@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed (breaking)
+
+Public items nothing calls, here or in any known consumer.
+
+- **The lenient parser** (`affinidi-keri-core`): `parser::parse_next_lenient`,
+  `parser::parse_all_lenient`, the `Attachment::Unknown` variant they alone
+  produced, and `ParsedMessage::has_uninterpreted_attachments`, which could only
+  report on that variant. Parsing is strict only: an attachment group the
+  parser cannot interpret fails the stream, as `parse_next` and `parse_all`
+  already did.
+- `said::DEFAULT_DIGEST_CODE` (`affinidi-keri-core`), a constant nothing read.
+- `keys::sn_dg_key` (`affinidi-keri-db`), a key encoder no table uses.
+- `direct::KeyStateEntry` (`affinidi-keri`), a snapshot type nothing built.
+
 ## [0.8.1] - 2026-11-11
 
 ### Added

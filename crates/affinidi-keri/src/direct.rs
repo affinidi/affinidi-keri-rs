@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 
-use affinidi_keri_core::CoreError;
 use affinidi_keri_core::kever::Kever;
 use affinidi_keri_core::parser::{self, Attachment, ParsedMessage};
 use affinidi_keri_core::serder::Serder;
@@ -104,15 +103,6 @@ pub fn process_parsed(
             }
             Attachment::ReceiptCouples(couples) => {
                 receipt_couples.extend_from_slice(couples);
-            }
-            // A group we could not interpret may be carrying the very
-            // signatures this function is about to check, so refuse the
-            // message rather than process it as if nothing were attached.
-            Attachment::Unknown { code, .. } => {
-                return Err(KeriError::Core(CoreError::ParseError(format!(
-                    "message for '{prefix}' carries an uninterpreted attachment \
-                     group {code:?}; refusing to process it"
-                ))));
             }
             Attachment::WitnessSigs(_)
             | Attachment::FirstSeenReplayCouples(_)
@@ -212,29 +202,6 @@ pub fn process_parsed(
         said,
         ilk,
     })
-}
-
-/// Minimal key state entry tracked by the direct mode verifier.
-///
-/// Provides a lightweight snapshot of a Kever's state for external consumption.
-#[derive(Debug, Clone)]
-pub struct KeyStateEntry {
-    /// The identifier prefix.
-    pub prefix: String,
-    /// The latest seen sequence number.
-    pub sn: u64,
-    /// The SAID of the latest processed event.
-    pub said: String,
-}
-
-impl From<&Kever> for KeyStateEntry {
-    fn from(kever: &Kever) -> Self {
-        Self {
-            prefix: kever.prefix().to_string(),
-            sn: kever.sn(),
-            said: kever.state().last_event_digest.clone(),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -244,12 +244,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Attachment::SealSourceCouples(couples) => {
                 println!("    [{i}] SealSourceCouples: {} couple(s)", couples.len());
             }
-            Attachment::Unknown { code, count, raw } => {
-                println!(
-                    "    [{i}] uninterpreted group {code} (count {count}): {} bytes",
-                    raw.len()
-                );
-            }
             other => {
                 println!("    [{i}] {other:?}");
             }

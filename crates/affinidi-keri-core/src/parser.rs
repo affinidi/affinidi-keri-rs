@@ -90,20 +90,6 @@ pub enum Attachment {
     TransIdxSigGroups(Vec<TransIdxSigGroup>),
     /// Disclosed blinded states of a blindable registry update (2.x `-a`).
     BlindedStates(Vec<BlindedState>),
-    /// A group whose counter code this parser does not interpret.
-    ///
-    /// Only produced by [`parse_all_lenient`]; strict parsing rejects the
-    /// stream instead. `raw` holds *every remaining attachment byte*, not just
-    /// this group: an uninterpreted counter's length cannot be derived, so
-    /// nothing after it can be located either.
-    Unknown {
-        /// The counter code, e.g. `"-F"`.
-        code: String,
-        /// The counter's count field, whose unit depends on the group.
-        count: usize,
-        /// The remaining attachment bytes, starting after the counter.
-        raw: Vec<u8>,
-    },
 }
 
 impl ParsedMessage {
@@ -152,17 +138,6 @@ impl ParsedMessage {
             })
             .unwrap_or(&[])
     }
-
-    /// Whether any attachment group could not be interpreted.
-    ///
-    /// Verification paths must refuse a message where this is true: an
-    /// uninterpreted group may be carrying the signatures or receipts that
-    /// were supposed to be checked.
-    pub fn has_uninterpreted_attachments(&self) -> bool {
-        self.attachments
-            .iter()
-            .any(|a| matches!(a, Attachment::Unknown { .. }))
-    }
 }
 
 /// Parse the next message from a byte stream.
@@ -178,7 +153,7 @@ impl ParsedMessage {
 /// Returns `CoreError::ParseError` if the stream cannot be parsed.
 pub fn parse_next(stream: &[u8]) -> Result<(ParsedMessage, usize), CoreError> {
     let mut genus = CounterTable::V1;
-    parse_next_inner(stream, &mut genus, true)
+    parse_next_inner(stream, &mut genus)
 }
 
 /// Parse the next message in a stream whose genus so far is `genus`.
@@ -193,27 +168,12 @@ pub fn parse_next_in(
     stream: &[u8],
     genus: &mut CounterTable,
 ) -> Result<(ParsedMessage, usize), CoreError> {
-    parse_next_inner(stream, genus, true)
-}
-
-/// Like [`parse_next`], but records an uninterpretable attachment group as
-/// [`Attachment::Unknown`] instead of failing.
-///
-/// Use only for inspection. Anything that verifies signatures must use the
-/// strict form, or at minimum reject a message where
-/// [`ParsedMessage::has_uninterpreted_attachments`] is true.
-///
-/// # Errors
-/// Returns `CoreError::ParseError` if the message body cannot be parsed.
-pub fn parse_next_lenient(stream: &[u8]) -> Result<(ParsedMessage, usize), CoreError> {
-    let mut genus = CounterTable::V1;
-    parse_next_inner(stream, &mut genus, false)
+    parse_next_inner(stream, genus)
 }
 
 fn parse_next_inner(
     stream: &[u8],
     genus: &mut CounterTable,
-    strict: bool,
 ) -> Result<(ParsedMessage, usize), CoreError> {
     let mut offset = 0;
     // Genus-version counters before the message switch the stream's genus.
@@ -236,7 +196,7 @@ fn parse_next_inner(
     // A message body is a JSON, CBOR or MessagePack map, or (in a 2.x
     // stream) a CESR-native group.
     if first == b'{' || is_cbor_start(first) || is_msgpack_start(first) {
-        let (msg, consumed) = parse_next_sad(rest, *genus, strict)?;
+        let (msg, consumed) = parse_next_sad(rest, *genus)?;
         Ok((msg, offset + consumed))
     } else if first == b'-' {
         let counter = read_counter(rest)?;
@@ -244,7 +204,7 @@ fn parse_next_inner(
         if *genus == CounterTable::V2 && matches!(base, "F" | "G") {
             // keripy CounterCodex_2_0: FixBodyGroup, MapBodyGroup. A native
             // CESR body (P8).
-            let (msg, consumed) = parse_next_sad(rest, *genus, strict)?;
+            let (msg, consumed) = parse_next_sad(rest, *genus)?;
             return Ok((msg, offset + consumed));
         }
         Err(match (*genus, base) {
@@ -275,19 +235,6 @@ fn parse_next_inner(
 /// Returns `CoreError::ParseError` if any message cannot be parsed. A frame
 /// that cannot be read fails the whole stream: nothing is skipped (P3).
 pub fn parse_all(stream: &[u8]) -> Result<Vec<ParsedMessage>, CoreError> {
-    parse_all_inner(stream, true)
-}
-
-/// Like [`parse_all`], but records uninterpretable attachment groups as
-/// [`Attachment::Unknown`] instead of failing. See [`parse_next_lenient`].
-///
-/// # Errors
-/// Returns `CoreError::ParseError` if a message body cannot be parsed.
-pub fn parse_all_lenient(stream: &[u8]) -> Result<Vec<ParsedMessage>, CoreError> {
-    parse_all_inner(stream, false)
-}
-
-fn parse_all_inner(stream: &[u8], strict: bool) -> Result<Vec<ParsedMessage>, CoreError> {
     let mut messages = Vec::new();
     let mut offset = 0;
     let mut genus = CounterTable::V1;
@@ -308,7 +255,7 @@ fn parse_all_inner(stream: &[u8], strict: bool) -> Result<Vec<ParsedMessage>, Co
             }
         }
 
-        let (msg, consumed) = parse_next_inner(&stream[offset..], &mut genus, strict)?;
+        let (msg, consumed) = parse_next_inner(&stream[offset..], &mut genus)?;
         if consumed == 0 {
             return Err(CoreError::ParseError(
                 "parse_next consumed zero bytes".into(),
@@ -323,11 +270,7 @@ fn parse_all_inner(stream: &[u8], strict: bool) -> Result<Vec<ParsedMessage>, Co
 
 /// Parse a message body (JSON, CBOR, MessagePack or native CESR) followed by
 /// CESR attachments, read in the stream's genus.
-fn parse_next_sad(
-    stream: &[u8],
-    genus: CounterTable,
-    strict: bool,
-) -> Result<(ParsedMessage, usize), CoreError> {
+fn parse_next_sad(stream: &[u8], genus: CounterTable) -> Result<(ParsedMessage, usize), CoreError> {
     let serder = Serder::from_raw(stream)?;
     let msg_size = serder.size();
 
@@ -349,7 +292,7 @@ fn parse_next_sad(
     }
 
     let rest = &stream[msg_size..];
-    let (attachments, att_consumed) = parse_attachments(rest, genus, strict)?;
+    let (attachments, att_consumed) = parse_attachments(rest, genus)?;
 
     let total_consumed = msg_size + att_consumed;
     Ok((
@@ -366,16 +309,13 @@ fn parse_next_sad(
 /// `table` decides what each counter code means and what its count counts;
 /// see [`CounterTable`].
 ///
-/// In strict mode a counter code this parser does not model is an error. In
-/// lenient mode it is recorded as [`Attachment::Unknown`] and parsing stops,
-/// because a group of unknown shape has unknown length — nothing after it can
-/// be located.
+/// A counter code this parser does not model is an error: a group of unknown
+/// shape has unknown length, so nothing after it could be located.
 ///
 /// Returns the parsed attachments and the number of bytes consumed.
 fn parse_attachments(
     data: &[u8],
     table: CounterTable,
-    strict: bool,
 ) -> Result<(Vec<Attachment>, usize), CoreError> {
     let mut attachments = Vec::new();
     let mut offset = 0;
@@ -398,27 +338,11 @@ fn parse_attachments(
         {
             break;
         }
-        let (group, consumed) = parse_group(&data[offset..], table, strict)?;
+        let (group, consumed) = parse_group(&data[offset..], table)?;
         offset += consumed;
         match group {
-            Group::One(a) => {
-                let stop = matches!(a, Attachment::Unknown { .. });
-                attachments.push(a);
-                if stop {
-                    offset = data.len();
-                    break;
-                }
-            }
-            Group::Many(inner) => {
-                let stop = inner
-                    .iter()
-                    .any(|a| matches!(a, Attachment::Unknown { .. }));
-                attachments.extend(inner);
-                if stop {
-                    offset = data.len();
-                    break;
-                }
-            }
+            Group::One(a) => attachments.push(a),
+            Group::Many(inner) => attachments.extend(inner),
         }
     }
 
@@ -434,31 +358,17 @@ enum Group {
 
 /// Parse the counted group at the head of `data`, returning it and the bytes
 /// it occupies.
-fn parse_group(
-    data: &[u8],
-    table: CounterTable,
-    strict: bool,
-) -> Result<(Group, usize), CoreError> {
+fn parse_group(data: &[u8], table: CounterTable) -> Result<(Group, usize), CoreError> {
     let counter = read_counter(data)?;
     let mut offset = counter.size;
     let code = counter.code.clone();
     let count = counter.count;
 
     let Some(kind) = GroupKind::classify(&code, table) else {
-        if strict {
-            return Err(CoreError::ParseError(format!(
-                "unrecognised attachment counter code {code:?} for {table:?}; \
-                 refusing to guess its length"
-            )));
-        }
-        return Ok((
-            Group::One(Attachment::Unknown {
-                code,
-                count,
-                raw: data[offset..].to_vec(),
-            }),
-            data.len(),
-        ));
+        return Err(CoreError::ParseError(format!(
+            "unrecognised attachment counter code {code:?} for {table:?}; \
+             refusing to guess its length"
+        )));
     };
 
     let body = &data[offset..];
@@ -468,7 +378,7 @@ fn parse_group(
             // into exactly that span so a wrapper cannot swallow the groups
             // that follow it, nor stop short of its own.
             let span = quadlet_span(body, count)?;
-            let (inner, consumed) = parse_attachments(&body[..span], table, strict)?;
+            let (inner, consumed) = parse_attachments(&body[..span], table)?;
             if consumed != span {
                 return Err(CoreError::ParseError(format!(
                     "attachment group declared {span} bytes but its contents \
@@ -515,24 +425,14 @@ fn parse_group(
             offset += n;
             Attachment::TransIdxSigGroups(groups)
         }
-        // Modelled in the code table but not parsed. Treated exactly like an
+        // Modelled in the code table but not parsed. Refused exactly like an
         // unrecognised code rather than skipped, because its internal shape
         // is what determines its length.
         _ => {
-            if strict {
-                return Err(CoreError::ParseError(format!(
-                    "attachment group {code:?} ({kind:?}) is not yet supported; \
-                     refusing to guess its length"
-                )));
-            }
-            return Ok((
-                Group::One(Attachment::Unknown {
-                    code,
-                    count,
-                    raw: body.to_vec(),
-                }),
-                data.len(),
-            ));
+            return Err(CoreError::ParseError(format!(
+                "attachment group {code:?} ({kind:?}) is not yet supported; \
+                 refusing to guess its length"
+            )));
         }
     };
     Ok((Group::One(group), offset))

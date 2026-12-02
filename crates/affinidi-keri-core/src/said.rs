@@ -18,9 +18,6 @@ use affinidi_keri_crypto::Diger;
 use crate::error::CoreError;
 use crate::version::SerializationKind;
 
-/// Default digest algorithm code for SAID computation (Blake3-256).
-pub const DEFAULT_DIGEST_CODE: &str = "E";
-
 /// Compute the SAID for a JSON value.
 ///
 /// The `label` identifies which field to use as the SAID field (typically `"d"`).

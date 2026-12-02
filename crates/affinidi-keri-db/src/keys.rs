@@ -20,13 +20,6 @@ pub fn dg_key(prefix: &str, digest: &str) -> String {
     format!("{prefix}{SEP}{digest}")
 }
 
-/// Encode a key from prefix, sequence number, and digest.
-///
-/// Format: `{prefix}.{sn:032x}.{digest}`.
-pub fn sn_dg_key(prefix: &str, sn: u64, digest: &str) -> String {
-    format!("{prefix}{SEP}{sn:032x}{SEP}{digest}")
-}
-
 /// Extract the prefix from a compound key.
 pub fn split_prefix(key: &str) -> Option<&str> {
     key.split(SEP).next()
