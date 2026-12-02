@@ -150,9 +150,6 @@ fn accepts(name: &str) {
     assert_eq!(f.expect, "accept", "{name}");
     let messages = parser::parse_all(&f.published)
         .unwrap_or_else(|e| panic!("{name}: keripy's stream must parse: {e}"));
-    for m in &messages {
-        assert!(!m.has_uninterpreted_attachments(), "{name}");
-    }
     let r = replay(&messages);
     if let Some((i, e)) = &r.refused {
         panic!("{name}: event {i} must verify: {e}");

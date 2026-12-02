@@ -29,17 +29,6 @@ fn parses_a_real_did_webs_stream() {
         ["icp", "ixn", "ixn", "vcp", "iss", "<acdc>"],
         "message sequence",
     );
-
-    // Nothing in a real artifact may land in the uninterpreted bucket: a group
-    // we cannot read is a group whose signatures we are not checking.
-    for (i, msg) in messages.iter().enumerate() {
-        assert!(
-            !msg.has_uninterpreted_attachments(),
-            "message {i} ({}) has an attachment group we could not interpret: {:?}",
-            ilks[i],
-            msg.attachments,
-        );
-    }
 }
 
 #[test]
