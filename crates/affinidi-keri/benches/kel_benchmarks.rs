@@ -129,7 +129,7 @@ fn kel_resolution_with_judge(c: &mut Criterion) {
             || {
                 let dir = tempfile::tempdir().unwrap();
                 let store = LmdbStore::open_with_config(dir.path(), &bench_config).unwrap();
-                let judge = Judge::new(Box::new(store));
+                let judge = Judge::new(Box::new(store)).unwrap();
                 (dir, judge, messages.clone())
             },
             |(_dir, mut judge, msgs)| {

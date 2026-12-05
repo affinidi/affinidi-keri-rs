@@ -22,6 +22,20 @@ use crate::protocol::ProtocolVersion;
 /// A single KERI identifier manager.
 ///
 /// Holds the signing keys, next keys, and event state for one AID.
+///
+/// # Security
+/// Every key a `Hab` signs with, current and pre-rotated, for every future
+/// rotation too, is derived from its salt and a fixed path (keripy's
+/// `Salter` scheme). The salt is therefore the identifier's root secret:
+/// whoever learns it can derive the next keys as well, so a rotation does not
+/// recover from its exposure; only abandoning the identifier does. Keep the
+/// salt in an HSM- or KMS-protected store, never beside [`HabState`] or the
+/// key event log. An identifier that needs its next keys held apart from its
+/// current ones (so that pre-rotation protects against compromise of the
+/// signing environment) should be driven through
+/// [`controller`](crate::controller), which signs with any
+/// [`KeySigner`](crate::controller::KeySigner) and commits to next keys by
+/// their public key or digest alone.
 pub struct Hab {
     /// Human-readable name for this identifier.
     name: String,

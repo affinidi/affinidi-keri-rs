@@ -706,14 +706,21 @@ impl Weight {
         }
     }
 
-    fn at_least_one(sum: &[Self]) -> bool {
-        // Σ n/d >= 1, over a common denominator.
-        let den = sum.iter().fold(1u128, |l, w| {
+    /// Whether Σ n/d >= 1, over a common denominator. Weights come from the
+    /// message, so a sum too large to compute is an error, not a wrap.
+    fn at_least_one(sum: &[Self]) -> Result<bool, CoreError> {
+        let overflow = || err("threshold weights too large to sum");
+        let den = sum.iter().try_fold(1u128, |l, w| {
             let g = gcd(l, w.den);
-            l / g * w.den
-        });
-        let num: u128 = sum.iter().map(|w| w.num * (den / w.den)).sum();
-        num >= den
+            (l / g).checked_mul(w.den).ok_or_else(overflow)
+        })?;
+        let num = sum.iter().try_fold(0u128, |acc, w| {
+            w.num
+                .checked_mul(den / w.den)
+                .and_then(|n| acc.checked_add(n))
+                .ok_or_else(overflow)
+        })?;
+        Ok(num >= den)
     }
 }
 
@@ -730,14 +737,14 @@ fn check_clauses(clauses: &[Vec<Element>]) -> Result<(), CoreError> {
             match e {
                 Element::Weight(w) => top.push(*w),
                 Element::Nested(w, nested) => {
-                    if !Weight::at_least_one(nested) {
+                    if !Weight::at_least_one(nested)? {
                         return Err(err("a nested threshold clause sums to less than 1"));
                     }
                     top.push(*w);
                 }
             }
         }
-        if !Weight::at_least_one(&top) {
+        if !Weight::at_least_one(&top)? {
             return Err(err("a threshold clause sums to less than 1"));
         }
     }
@@ -910,10 +917,14 @@ fn read_group<'a>(
         .count
         .checked_mul(4)
         .ok_or_else(|| err("group size overflow"))?;
+    let end = counter
+        .size
+        .checked_add(len)
+        .ok_or_else(|| err("group size overflow"))?;
     let content = buf
-        .get(counter.size..counter.size + len)
+        .get(counter.size..end)
         .ok_or_else(|| err("truncated group"))?;
-    Ok((selector, content, &buf[counter.size + len..]))
+    Ok((selector, content, &buf[end..]))
 }
 
 const GENERIC_MAP: char = 'I';
@@ -1213,7 +1224,11 @@ pub(crate) fn body_size(buf: &[u8]) -> Result<usize, CoreError> {
             counter.code
         )));
     }
-    Ok(counter.size + counter.count * 4)
+    counter
+        .count
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(counter.size))
+        .ok_or_else(|| err("body size overflow"))
 }
 
 /// Read the native body at the head of `buf`, as keripy's `Serder._loads`.
@@ -1605,6 +1620,22 @@ fn write_acdc_field(label: &str, value: &SadValue, version: &Version) -> Result<
 
 #[cfg(test)]
 mod tests {
+    /// Regression (KERI-D05): summing weights with large coprime
+    /// denominators overflowed (a panic in debug, a wrap in release).
+    #[test]
+    fn a_weight_sum_too_large_to_compute_is_an_error() {
+        let w = |s: &str| Weight::parse(s).unwrap();
+        // Three primes near 2^61: their product does not fit in a u128.
+        let huge = [
+            w("1/2305843009213693951"),
+            w("1/2305843009213693967"),
+            w("1/2305843009213693973"),
+        ];
+        assert!(Weight::at_least_one(&huge).is_err());
+        assert!(Weight::at_least_one(&[w("1/2"), w("1/2")]).unwrap());
+        assert!(!Weight::at_least_one(&[w("1/3"), w("1/3")]).unwrap());
+    }
+
     use super::*;
 
     #[test]

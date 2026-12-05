@@ -137,12 +137,35 @@ impl IssuerLog {
     /// a caller that verifies delegation itself builds the log with
     /// [`IssuerLog::new`].
     ///
+    /// The witness threshold is enforced: an event whose key state has a
+    /// backer threshold `bt` above 0 must carry valid signatures from at least
+    /// `bt` of that state's backers, as attached witness signatures, attached
+    /// receipt couples, or receipt couples of an `rct` message in the stream
+    /// for the event's sequence number. Each is verified over the event.
+    ///
     /// # Errors
-    /// Returns [`CoreError`] if the KEL does not verify, or is delegated.
+    /// Returns [`CoreError`] if the KEL does not verify, is delegated, or an
+    /// event is not witnessed to its backer threshold.
     pub fn replay(stream: &[ParsedMessage], prefix: &str) -> Result<Self, CoreError> {
         let mut kever: Option<Kever> = None;
         let mut events = Vec::new();
         let mut superseded = Vec::new();
+        let receipts: Vec<StreamReceipts<'_>> = stream
+            .iter()
+            .filter(|m| {
+                is_keri(m)
+                    && m.serder.ilk().ok().as_deref() == Some("rct")
+                    && m.serder.prefix().ok().as_deref() == Some(prefix)
+            })
+            .filter_map(|m| {
+                let sn = m.serder.sn().ok()?;
+                Some(m.attachments.iter().filter_map(move |a| match a {
+                    Attachment::ReceiptCouples(c) => Some((sn, c.as_slice())),
+                    _ => None,
+                }))
+            })
+            .flatten()
+            .collect();
         for msg in stream {
             if !is_keri(msg) || msg.serder.prefix().ok().as_deref() != Some(prefix) {
                 continue;
@@ -171,6 +194,7 @@ impl IssuerLog {
                 _ => continue,
             }
             let k = kever.as_ref().expect("set above");
+            verify_witnessed(msg, k.state(), &receipts)?;
             // A superseding rotation takes the log back to its own sequence
             // number: the interaction events it superseded, and whatever they
             // anchored, are no longer the issuer's (P7).
@@ -390,6 +414,71 @@ pub fn designations(
 /// A per-credential outcome: `Ok(None)` when it was not (yet) issued,
 /// `Err` with a reason when it does not verify.
 type Outcome = Result<Option<Credential>, String>;
+
+/// The receipt couples of an `rct` in a stream, by the sequence number it
+/// receipts.
+type StreamReceipts<'a> = (u64, &'a [(String, Vec<u8>)]);
+
+/// Check that `msg`, an event whose resulting key state is `state`, carries
+/// valid signatures from at least `state.backer_threshold` of `state.backers`:
+/// attached indexed witness signatures (indexed into the backers), attached
+/// receipt couples, or the couples of an `rct` for its sequence number.
+fn verify_witnessed(
+    msg: &ParsedMessage,
+    state: &KeyState,
+    receipts: &[StreamReceipts<'_>],
+) -> Result<(), CoreError> {
+    if state.backer_threshold == 0 {
+        return Ok(());
+    }
+    let raw = msg.serder.raw();
+    let sn = msg.serder.sn()?;
+    let mut witnessed: Vec<&str> = Vec::new();
+    let mut count = |backer: &str, sig: &[u8]| -> Result<(), CoreError> {
+        let Some(backer) = state.backers.iter().find(|b| b.as_str() == backer) else {
+            return Ok(());
+        };
+        if witnessed.contains(&backer.as_str()) {
+            return Ok(());
+        }
+        let verfer = Verfer::from_qb64(backer).map_err(CoreError::Crypto)?;
+        if !verfer.transferable() && verfer.verify(raw, sig).map_err(CoreError::Crypto)? {
+            witnessed.push(backer.as_str());
+        }
+        Ok(())
+    };
+    for attachment in &msg.attachments {
+        match attachment {
+            Attachment::WitnessSigs(sigs) => {
+                for sig in sigs {
+                    if let Some(backer) = state.backers.get(sig.index()) {
+                        count(backer, sig.raw())?;
+                    }
+                }
+            }
+            Attachment::ReceiptCouples(couples) => {
+                for (backer, sig) in couples {
+                    count(backer, sig)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (_, couples) in receipts.iter().filter(|(s, _)| *s == sn) {
+        for (backer, sig) in couples.iter() {
+            count(backer, sig)?;
+        }
+    }
+    let got = witnessed.len();
+    if got < state.backer_threshold {
+        return Err(CoreError::Validation(format!(
+            "event at sn {sn} of {} is witnessed by {got} of its backers; its backer \
+             threshold is {}",
+            state.prefix, state.backer_threshold
+        )));
+    }
+    Ok(())
+}
 
 fn is_keri(msg: &ParsedMessage) -> bool {
     msg.serder

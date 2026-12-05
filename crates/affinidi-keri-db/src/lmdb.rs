@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use heed::types::*;
 use heed::{Database, Env, EnvFlags, EnvOpenOptions};
 
+use crate::duplicity::DuplicityRecord;
 use crate::error::DbError;
 use crate::keys;
 use crate::store::KeriStore;
@@ -55,6 +56,10 @@ pub struct LmdbStore {
     pses: Database<Str, Bytes>,
     /// Hab data: keyed by name -> serialized config
     habs: Database<Str, Bytes>,
+    /// Duplicitous prefixes: keyed by prefix -> empty
+    dups: Database<Str, Bytes>,
+    /// Duplicitous Event Log: keyed by prefix.sn.said -> encoded record
+    dels: Database<Str, Bytes>,
 }
 
 impl LmdbStore {
@@ -83,6 +88,10 @@ impl LmdbStore {
         let ooes = env.create_database(&mut wtxn, Some("ooes"))?;
         let pses = env.create_database(&mut wtxn, Some("pses"))?;
         let habs = env.create_database(&mut wtxn, Some("habs"))?;
+        // Added after 0.8.1. `create_database` creates them in an existing
+        // store on first open; no other migration is needed.
+        let dups = env.create_database(&mut wtxn, Some("dups"))?;
+        let dels = env.create_database(&mut wtxn, Some("dels"))?;
 
         wtxn.commit()?;
 
@@ -100,6 +109,8 @@ impl LmdbStore {
             ooes,
             pses,
             habs,
+            dups,
+            dels,
         })
     }
 
@@ -143,6 +154,10 @@ impl LmdbStore {
         let ooes = env.create_database(&mut wtxn, Some("ooes"))?;
         let pses = env.create_database(&mut wtxn, Some("pses"))?;
         let habs = env.create_database(&mut wtxn, Some("habs"))?;
+        // Added after 0.8.1. `create_database` creates them in an existing
+        // store on first open; no other migration is needed.
+        let dups = env.create_database(&mut wtxn, Some("dups"))?;
+        let dels = env.create_database(&mut wtxn, Some("dels"))?;
 
         wtxn.commit()?;
 
@@ -160,6 +175,8 @@ impl LmdbStore {
             ooes,
             pses,
             habs,
+            dups,
+            dels,
         })
     }
 
@@ -170,6 +187,23 @@ impl LmdbStore {
         self.env
             .force_sync()
             .map_err(|e| DbError::Database(format!("sync failed: {e}")))
+    }
+
+    /// Remove the KEL and first-seen entries of `prefix` above `sn`.
+    fn truncate_above(&self, wtxn: &mut heed::RwTxn, prefix: &str, sn: u64) -> Result<(), DbError> {
+        let Some(next) = sn.checked_add(1) else {
+            return Ok(());
+        };
+        let start = keys::sn_key(prefix, next);
+        // Every key of `prefix` starts with `prefix.`, and `/` follows `.`.
+        let end = format!("{prefix}/");
+        let range = (
+            std::ops::Bound::Included(start.as_str()),
+            std::ops::Bound::Excluded(end.as_str()),
+        );
+        self.kels.delete_range(wtxn, &range)?;
+        self.fels.delete_range(wtxn, &range)?;
+        Ok(())
     }
 
     /// Open a temporary store for testing.
@@ -379,6 +413,50 @@ impl KeriStore for LmdbStore {
         Ok(kel.last().map(|(sn, _)| *sn))
     }
 
+    fn put_duplicity(
+        &self,
+        prefix: &str,
+        evidence: Option<&DuplicityRecord>,
+    ) -> Result<(), DbError> {
+        let mut wtxn = self.env.write_txn()?;
+        self.dups.put(&mut wtxn, prefix, &[])?;
+        if let Some(record) = evidence {
+            if record.prefix != prefix {
+                return Err(DbError::Database(
+                    "duplicity evidence names a different prefix".into(),
+                ));
+            }
+            let key = format!(
+                "{}.{}",
+                keys::sn_key(prefix, record.sn),
+                record.duplicitous_said
+            );
+            self.dels.put(&mut wtxn, &key, &record.encode()?)?;
+        }
+        wtxn.commit()?;
+        Ok(())
+    }
+
+    fn list_duplicitous(&self) -> Result<Vec<String>, DbError> {
+        let rtxn = self.env.read_txn()?;
+        let mut prefixes = Vec::new();
+        for item in self.dups.iter(&rtxn)? {
+            let (key, _) = item?;
+            prefixes.push(key.to_string());
+        }
+        Ok(prefixes)
+    }
+
+    fn get_duplicity_records(&self, limit: usize) -> Result<Vec<DuplicityRecord>, DbError> {
+        let rtxn = self.env.read_txn()?;
+        let mut records = Vec::new();
+        for item in self.dels.iter(&rtxn)?.take(limit) {
+            let (_, bytes) = item?;
+            records.push(DuplicityRecord::decode(bytes)?);
+        }
+        Ok(records)
+    }
+
     fn store_event(
         &self,
         said: &str,
@@ -392,6 +470,7 @@ impl KeriStore for LmdbStore {
         self.evts.put(&mut wtxn, said, event)?;
         self.kels.put(&mut wtxn, &sn_key, said)?;
         self.fels.put(&mut wtxn, &sn_key, said)?;
+        self.truncate_above(&mut wtxn, prefix, sn)?;
         if let Some(s) = sigs {
             self.sigs.put(&mut wtxn, said, s)?;
         }
@@ -414,6 +493,7 @@ impl KeriStore for LmdbStore {
         self.evts.put(&mut wtxn, said, event)?;
         self.kels.put(&mut wtxn, &sn_key, said)?;
         self.fels.put(&mut wtxn, &sn_key, said)?;
+        self.truncate_above(&mut wtxn, prefix, sn)?;
         if let Some(s) = sigs {
             self.sigs.put(&mut wtxn, said, s)?;
         }
@@ -545,6 +625,62 @@ mod tests {
 
         store.append_kel(prefix, 1, "Esaid1").unwrap();
         assert_eq!(store.latest_sn(prefix).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn store_event_drops_superseded_entries_above_it() {
+        let store = temp_store();
+        for sn in 0..4 {
+            store
+                .store_event(&format!("Esaid{sn}"), b"e", "DPRE", sn, None)
+                .unwrap();
+        }
+        // Another prefix sharing the leading characters is untouched.
+        store.store_event("Eother", b"e", "DPREX", 3, None).unwrap();
+        store.store_event("Erot2", b"r", "DPRE", 2, None).unwrap();
+        assert_eq!(
+            store.get_kel("DPRE").unwrap(),
+            vec![
+                (0, "Esaid0".to_string()),
+                (1, "Esaid1".to_string()),
+                (2, "Erot2".to_string())
+            ]
+        );
+        assert_eq!(store.get_first_seen("DPRE", 2).unwrap().unwrap(), "Erot2");
+        assert!(store.get_first_seen("DPRE", 3).unwrap().is_none());
+        assert_eq!(store.get_kel_said("DPREX", 3).unwrap().unwrap(), "Eother");
+        assert_eq!(store.get_first_seen("DPREX", 3).unwrap().unwrap(), "Eother");
+    }
+
+    #[test]
+    fn duplicity_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = DuplicityRecord {
+            prefix: "EPRE".into(),
+            sn: 1,
+            first_seen_said: "Ea".into(),
+            duplicitous_said: "Eb".into(),
+            first_seen_event: b"a".to_vec(),
+            duplicitous_event: b"b".to_vec(),
+        };
+        {
+            let store = LmdbStore::open(dir.path()).unwrap();
+            assert!(store.list_duplicitous().unwrap().is_empty());
+            store.put_duplicity("EPRE", Some(&record)).unwrap();
+            // Idempotent.
+            store.put_duplicity("EPRE", Some(&record)).unwrap();
+            store.put_duplicity("EOTHER", None).unwrap();
+            let mut wrong = record.clone();
+            wrong.prefix = "EWRONG".into();
+            assert!(store.put_duplicity("EPRE", Some(&wrong)).is_err());
+        }
+        let store = LmdbStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.list_duplicitous().unwrap(),
+            vec!["EOTHER".to_string(), "EPRE".to_string()]
+        );
+        assert_eq!(store.get_duplicity_records(10).unwrap(), vec![record]);
+        assert!(store.get_duplicity_records(0).unwrap().is_empty());
     }
 
     #[test]

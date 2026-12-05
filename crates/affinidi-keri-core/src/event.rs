@@ -145,9 +145,12 @@ pub struct InteractionEvent {
 /// Field order: v, t, d, i, s, kt, k, nt, n, bt, b, c, a, di
 ///
 /// # Security
-/// TODO: Processing delegated events requires verifying that the delegator's
-/// KEL contains an anchored seal authorizing this delegation. Without this
-/// check, any party can claim delegation from any delegator.
+/// This type only describes the body: its `di` is a claim the delegated
+/// identifier makes about itself. A `dip` is verified with
+/// [`Kever::new_delegated`](crate::kever::Kever::new_delegated), which checks
+/// that the delegator's KEL anchors a seal for this exact event (and honours
+/// the delegator's `DND` trait); [`Kever::new`](crate::kever::Kever::new)
+/// refuses a `dip`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegatedInceptionEvent {
     /// Version string.

@@ -664,10 +664,17 @@ impl Kever {
         }
 
         // Basic AID: prefix is a public key
-        if Verfer::from_qb64(&icp.prefix).is_ok() {
+        if let Ok(verfer) = Verfer::from_qb64(&icp.prefix) {
             if icp.keys.is_empty() || icp.prefix != icp.keys[0] {
                 return Err(CoreError::InvalidPrefix(
                     "basic prefix does not match first public key".into(),
+                ));
+            }
+            // A non-transferable prefix can never rotate, so it commits to no
+            // next keys (keripy refuses one that does).
+            if !verfer.transferable() && !icp.next_keys.is_empty() {
+                return Err(CoreError::InvalidPrefix(
+                    "non-transferable basic prefix commits to next keys".into(),
                 ));
             }
             return Ok(());
@@ -1266,6 +1273,43 @@ mod tests {
             err.contains("self-addressing prefix does not match event SAID"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Regression (KERI-D04): a non-transferable basic prefix with next keys
+    /// was accepted; keripy refuses it.
+    #[test]
+    fn a_non_transferable_basic_prefix_commits_to_no_next_keys() {
+        let signer = Signer::new_with_transferable("A", vec![42; 32], false).unwrap();
+        let key = signer.verfer().qb64().unwrap();
+        assert!(key.starts_with('B'));
+        let build = |next: Vec<String>| {
+            let nt = if next.is_empty() { "0" } else { "1" };
+            let mut sad = crate::sad!({
+                "v": "KERI10JSON000000_",
+                "t": "icp",
+                "d": "",
+                "i": key.clone(),
+                "s": "0",
+                "kt": "1",
+                "k": [key.clone()],
+                "nt": nt,
+                "n": next,
+                "bt": "0",
+                "b": [],
+                "c": [],
+                "a": []
+            });
+            fix_version_string(&mut sad);
+            said::compute_said(&mut sad, "d", "E", SerializationKind::Json).unwrap();
+            let serder = Serder::new(SerializationKind::Json, sad).unwrap();
+            let sig = signer.sign_indexed(serder.raw(), 0, false).unwrap();
+            Kever::new(&serder, &[sig], std::slice::from_ref(signer.verfer()))
+        };
+        assert!(build(vec![]).is_ok());
+        let err = build(vec![next_key_digest(&make_signer(43))])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("commits to next keys"), "{err}");
     }
 
     /// Verify that a basic (non-self-addressing) prefix must match the first key.
