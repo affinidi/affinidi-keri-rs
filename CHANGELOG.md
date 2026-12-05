@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **The CESR parser bounds attachment-group nesting** (`affinidi-keri-core`).
+  Nested attached-material wrappers (1.x `-V`, 2.x `-C`) deeper than
+  `parser::MAX_ATTACHMENT_NESTING` (8) fail with the new
+  `CoreError::NestingTooDeep`. A few kilobytes of nested wrappers used to
+  overflow the stack and abort the process before any signature was checked.
+- **Direct mode and the `Judge` fail closed** (`affinidi-keri`). A `rot`,
+  `ixn` or `drt` for a prefix with no key state is an error
+  (`KeriError::NotFound`), never `Ok` / `Accepted` without verification. Key
+  state is rebuilt from the store's KEL, every event re-verified, the first
+  time a prefix is touched (new `direct::load_kever`), so a restarted
+  verifier verifies as before, and a replayed inception cannot overwrite a
+  stored KEL. The `Judge` checks an event's SAID before its first-seen
+  decision.
+- **Direct mode refuses message types it does not verify** (`affinidi-keri`):
+  any ilk other than `icp`, `dip`, `rot`, `ixn`, `drt` and `rct` fails with
+  `CoreError::UnexpectedIlk` instead of being stored unverified under its
+  claimed SAID.
+- **Receipts are verified before they are stored** (`affinidi-keri`): every
+  couple of an `rct` must be a valid non-transferable signature over the
+  receipted event as the store's KEL holds it at `i`/`s`. Receipts are now
+  stored under the receipted event's SAID (previously the `rct`'s own `d`).
+- **Digest-only anchors count for the anti-omission check**
+  (`affinidi-keri-core`). Once an issuer anchors a registry event of the
+  stream by bare SAID or `{d}` seal, a later digest-only seal whose event is
+  not in the stream fails the read with `MissingAnchoredEvent`; a withheld
+  revocation anchored that way used to read as issued.
+- **A message's size comes from its own `v` field** (`affinidi-keri-core`):
+  a version-shaped token before `v` no longer decides where a message ends.
+- **`Hab`** (`affinidi-keri`): a failed rotation keeps the pre-rotated keys;
+  a rotation that would leave fewer backers than the backer threshold is
+  refused before it is signed; `Hab::resume` refuses key generations the
+  type cannot reach.
+
+### Changed (breaking)
+
+- `CoreError` has a new variant, `NestingTooDeep { max }`.
+- `direct::process_parsed` / `process_message` and `Judge::process` return
+  errors where they used to return success: an update with no key state, an
+  unknown ilk, and an unverifiable or empty receipt.
+
 ### Removed (breaking)
 
 Public items nothing calls, here or in any known consumer.

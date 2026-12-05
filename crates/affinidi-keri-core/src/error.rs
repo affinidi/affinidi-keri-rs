@@ -67,6 +67,10 @@ pub enum CoreError {
     #[error("parse error: {0}")]
     ParseError(String),
 
+    /// Attachment groups are nested deeper than the parser allows.
+    #[error("attachment groups nested deeper than {max} levels")]
+    NestingTooDeep { max: usize },
+
     /// Generic validation error.
     #[error("validation error: {0}")]
     Validation(String),

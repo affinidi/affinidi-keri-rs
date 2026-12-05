@@ -16,6 +16,13 @@ use crate::serder::Serder;
 /// Prevents memory exhaustion from malicious counter values.
 const MAX_ATTACHMENT_COUNT: usize = 4096;
 
+/// Maximum nesting depth of attached-material (`-V` / `-C`) wrapper groups.
+///
+/// Real streams nest at most one or two levels; each level costs one Rust
+/// stack frame, so without a bound a few kilobytes of nested wrappers
+/// overflow the stack and abort the process before any signature is checked.
+pub const MAX_ATTACHMENT_NESTING: usize = 8;
+
 /// Minimum size in bytes of a single CESR primitive (smallest qb64 code).
 const MIN_PRIMITIVE_SIZE: usize = 4;
 
@@ -266,7 +273,7 @@ fn parse_next_sad(stream: &[u8], genus: CounterTable) -> Result<(ParsedMessage, 
     }
 
     let rest = &stream[msg_size..];
-    let (attachments, att_consumed) = parse_attachments(rest, genus)?;
+    let (attachments, att_consumed) = parse_attachments(rest, genus, 0)?;
 
     let total_consumed = msg_size + att_consumed;
     Ok((
@@ -286,10 +293,14 @@ fn parse_next_sad(stream: &[u8], genus: CounterTable) -> Result<(ParsedMessage, 
 /// A counter code this parser does not model is an error: a group of unknown
 /// shape has unknown length, so nothing after it could be located.
 ///
+/// `depth` is the number of attached-material wrappers enclosing `data`; a
+/// wrapper nested deeper than [`MAX_ATTACHMENT_NESTING`] is refused.
+///
 /// Returns the parsed attachments and the number of bytes consumed.
 fn parse_attachments(
     data: &[u8],
     table: CounterTable,
+    depth: usize,
 ) -> Result<(Vec<Attachment>, usize), CoreError> {
     let mut attachments = Vec::new();
     let mut offset = 0;
@@ -298,8 +309,9 @@ fn parse_attachments(
     // next run of the stream.
     while offset < data.len() && data[offset] == b'-' && !data[offset..].starts_with(b"-_") {
         // CESR text is Base64, so all of it is ASCII. Checked up front so no
-        // later slice can land inside a multi-byte character.
-        if !data[offset..].is_ascii() {
+        // later slice can land inside a multi-byte character. A nested span
+        // lies inside a region the outermost level already checked.
+        if depth == 0 && !data[offset..].is_ascii() {
             return Err(CoreError::ParseError(
                 "attachment data contains non-ASCII bytes".into(),
             ));
@@ -312,7 +324,7 @@ fn parse_attachments(
         {
             break;
         }
-        let (group, consumed) = parse_group(&data[offset..], table)?;
+        let (group, consumed) = parse_group(&data[offset..], table, depth)?;
         offset += consumed;
         match group {
             Group::One(a) => attachments.push(a),
@@ -332,7 +344,11 @@ enum Group {
 
 /// Parse the counted group at the head of `data`, returning it and the bytes
 /// it occupies.
-fn parse_group(data: &[u8], table: CounterTable) -> Result<(Group, usize), CoreError> {
+fn parse_group(
+    data: &[u8],
+    table: CounterTable,
+    depth: usize,
+) -> Result<(Group, usize), CoreError> {
     let counter = read_counter(data)?;
     let mut offset = counter.size;
     let code = counter.code.clone();
@@ -351,8 +367,16 @@ fn parse_group(data: &[u8], table: CounterTable) -> Result<(Group, usize), CoreE
             // The count is in quadlets of nested attachment material. Recurse
             // into exactly that span so a wrapper cannot swallow the groups
             // that follow it, nor stop short of its own.
+            // Each level is a stack frame: bound the depth so a stream of
+            // nested wrappers cannot overflow the stack.
+            let depth = depth + 1;
+            if depth > MAX_ATTACHMENT_NESTING {
+                return Err(CoreError::NestingTooDeep {
+                    max: MAX_ATTACHMENT_NESTING,
+                });
+            }
             let span = quadlet_span(body, count)?;
-            let (inner, consumed) = parse_attachments(&body[..span], table)?;
+            let (inner, consumed) = parse_attachments(&body[..span], table, depth)?;
             if consumed != span {
                 return Err(CoreError::ParseError(format!(
                     "attachment group declared {span} bytes but its contents \
@@ -798,6 +822,80 @@ mod tests {
         assert_eq!(consumed, raw.len());
         assert_eq!(parsed.serder.ilk().unwrap(), "icp");
         assert!(parsed.attachments.is_empty());
+    }
+
+    /// A JSON `icp` body followed by `depth` nested attached-material
+    /// wrappers, the innermost empty. Built inside out so it stays linear.
+    fn nested_wrapper_stream(depth: usize) -> Vec<u8> {
+        let sad = crate::sad!({
+            "v": "KERI10JSON000000_",
+            "t": "icp",
+            "d": "",
+            "i": "",
+            "s": "0",
+            "kt": "1",
+            "k": ["DKey"],
+            "nt": "1",
+            "n": ["EDigest"],
+            "bt": "0",
+            "b": [],
+            "c": [],
+            "a": []
+        });
+        let serder = Serder::new(SerializationKind::Json, sad).unwrap();
+        let kind = GroupKind::AttachedMaterialQuadlets;
+        // Counters from innermost to outermost; each counts the quadlets of
+        // everything it wraps.
+        let mut counters = Vec::with_capacity(depth);
+        let mut wrapped = 0usize;
+        for _ in 0..depth {
+            let counter = kind.counter(CounterTable::V1, wrapped / 4).unwrap();
+            wrapped += counter.len();
+            counters.push(counter);
+        }
+        let mut out = serder.raw().to_vec();
+        for counter in counters.iter().rev() {
+            out.extend_from_slice(counter.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn nested_attachment_groups_within_limit_parse() {
+        let stream = nested_wrapper_stream(MAX_ATTACHMENT_NESTING);
+        let (parsed, consumed) = parse_next(&stream).unwrap();
+        assert_eq!(consumed, stream.len());
+        assert!(parsed.attachments.is_empty());
+    }
+
+    #[test]
+    fn nested_attachment_groups_beyond_limit_are_refused() {
+        let stream = nested_wrapper_stream(MAX_ATTACHMENT_NESTING + 1);
+        assert!(matches!(
+            parse_next(&stream),
+            Err(CoreError::NestingTooDeep {
+                max: MAX_ATTACHMENT_NESTING
+            })
+        ));
+    }
+
+    /// Regression (RL-01 / KERI-02): ten thousand nested wrappers used to
+    /// overflow the stack and abort the process. They must return an error.
+    #[test]
+    fn deeply_nested_attachment_groups_return_error_not_abort() {
+        let stream = nested_wrapper_stream(10_000);
+        // A small stack, so an unbounded recursion would certainly overflow.
+        let result = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let next = matches!(parse_next(&stream), Err(CoreError::NestingTooDeep { .. }));
+                let all = matches!(parse_all(&stream), Err(CoreError::NestingTooDeep { .. }));
+                next && all
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(result);
     }
 
     #[test]

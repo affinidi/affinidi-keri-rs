@@ -77,10 +77,14 @@ const MAX_DEL_TOTAL: usize = 10_000;
 /// further events for it — the identifier is considered "dead" per the KERI
 /// spec's duplicity handling rules.
 ///
+/// Key state (`kevers`) is rebuilt from the store's KEL, re-verified, the
+/// first time a prefix is touched, so a restarted Judge verifies events
+/// exactly as before and never accepts an event it has not verified.
+///
 /// # Security
 /// TODO: Duplicity evidence (`del`, `duplicitous`) is held only in memory.
-/// On restart all evidence is lost, allowing previously-detected duplicitous
-/// events to be replayed and accepted. Persist duplicity state to the store.
+/// On restart the verdict and the evidence are lost (the first-seen log in the
+/// store still refuses the forked event). Persist duplicity state to the store.
 pub struct Judge {
     store: Box<dyn KeriStore>,
     kevers: HashMap<String, Kever>,
@@ -117,7 +121,13 @@ impl Judge {
         let said = parsed.serder.said()?;
         let ilk = parsed.serder.ilk()?;
 
-        // Receipts don't affect key state — just pass through.
+        // Rebuild this prefix's key state from the stored KEL on first touch
+        // (an empty map after a restart), so every path below verifies
+        // against it.
+        direct::ensure_kever(&prefix, self.store.as_ref(), &mut self.kevers)?;
+
+        // Receipts don't affect key state — just pass through; direct mode
+        // verifies them against the receipted event.
         if ilk == "rct" {
             let result = direct::process_parsed(parsed, self.store.as_ref(), &mut self.kevers)?;
             return Ok(JudgeResult::Accepted(result));
@@ -131,6 +141,10 @@ impl Judge {
                 format!("prefix '{prefix}' is duplicitous — refusing further events"),
             )));
         }
+
+        // The first-seen decision below keys on the message's own `d`, so it
+        // must be the body's real SAID before it is trusted.
+        affinidi_keri_core::said::verify_said(parsed.serder.sad(), "d", "E", parsed.serder.kind())?;
 
         // Check the first-seen log BEFORE calling process_parsed,
         // because LMDB put is an upsert that would silently overwrite.
@@ -499,5 +513,51 @@ mod tests {
 
         // DEL must not have grown
         assert_eq!(judge.del().len(), 1);
+    }
+
+    /// Regression (RL-02): after a restart the Judge returned `Accepted` for
+    /// an unsigned ixn because it held no key state for the prefix.
+    #[test]
+    fn test_judge_restart_rebuilds_key_state_and_refuses_unsigned_events() {
+        let (mut hab, icp_msg, hab_store) = make_hab("alice", [0x01; 16]);
+        let anchor = affinidi_keri_core::sad!({"d": "ETestDigest_____________________________"});
+        let ixn_msg = hab.interact(&[anchor], hab_store.as_ref()).unwrap();
+        let unsigned_ixn = affinidi_keri_core::serder::Serder::from_raw(&ixn_msg)
+            .unwrap()
+            .raw()
+            .to_vec();
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut judge = Judge::new(Box::new(LmdbStore::open(dir.path()).unwrap()));
+            judge.process(&icp_msg).unwrap();
+        }
+
+        // Restart over the same store.
+        let mut judge = Judge::new(Box::new(LmdbStore::open(dir.path()).unwrap()));
+        assert!(judge.process(&unsigned_ixn).is_err());
+        assert_eq!(judge.verdict(hab.prefix()), Verdict::Trusted);
+        assert!(matches!(
+            judge.process(&icp_msg).unwrap(),
+            JudgeResult::DuplicateAccepted
+        ));
+        match judge.process(&ixn_msg).unwrap() {
+            JudgeResult::Accepted(r) => assert_eq!(r.sn, 1),
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+        assert_eq!(judge.kevers()[hab.prefix()].sn(), 1);
+    }
+
+    /// A rot/ixn for a prefix the Judge has never seen is an error, not
+    /// `Accepted`.
+    #[test]
+    fn test_judge_refuses_update_for_unknown_prefix() {
+        let (mut hab, _icp, hab_store) = make_hab("alice", [0x01; 16]);
+        let anchor = affinidi_keri_core::sad!({"d": "ETestDigest_____________________________"});
+        let ixn_msg = hab.interact(&[anchor], hab_store.as_ref()).unwrap();
+
+        let mut judge = Judge::new(temp_store());
+        assert!(judge.process(&ixn_msg).is_err());
+        assert_eq!(judge.verdict(hab.prefix()), Verdict::Unknown);
     }
 }
