@@ -165,12 +165,6 @@ impl Inception {
         self
     }
 
-    /// Set the configuration traits.
-    pub fn with_config_traits(mut self, traits: Vec<String>) -> Self {
-        self.config_traits = traits;
-        self
-    }
-
     /// Write the log in `version` instead of version 2.
     pub fn with_version(mut self, version: ProtocolVersion) -> Self {
         self.version = version;
