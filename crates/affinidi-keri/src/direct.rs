@@ -96,12 +96,87 @@ fn sigs_from_stored(bytes: &[u8]) -> Result<Vec<Siger>, KeriError> {
 /// the event, so they are not re-checked here; they were checked when the
 /// event was first accepted.
 ///
+/// A store written before [`KeriStore::store_event`] dropped superseded
+/// entries can still hold, above a superseding rotation, interaction events
+/// the rotation replaced. Such an event chains (`p`) to the event the KEL
+/// replaced at the sequence number before it, not to the KEL's own; it, and
+/// every entry after it, is not part of the log (KERI recovery: a rotation
+/// takes the interaction events it supersedes with it), so the rebuild stops
+/// there. An entry that chains to neither is an error.
+///
 /// # Errors
 /// Returns `KeriError` if the stored KEL cannot be read or does not verify.
 pub fn load_kever(prefix: &str, store: &dyn KeriStore) -> Result<Option<Kever>, KeriError> {
+    replay_kel(prefix, store, u64::MAX)
+}
+
+/// The key state of `prefix` as it stood after the event at `sn` of the
+/// stored KEL, rebuilt and re-verified as [`load_kever`] does. `None` when
+/// the store holds no KEL for `prefix`; an error if the KEL ends before `sn`.
+pub(crate) fn load_kever_at(
+    prefix: &str,
+    store: &dyn KeriStore,
+    sn: u64,
+) -> Result<Option<Kever>, KeriError> {
+    let kever = replay_kel(prefix, store, sn)?;
+    match &kever {
+        Some(k) if k.sn() != sn => Err(KeriError::NotFound(format!(
+            "the KEL of {prefix} ends at sn {}, before sn {sn}",
+            k.sn()
+        ))),
+        _ => Ok(kever),
+    }
+}
+
+/// Whether `serder`, the KEL's entry after `tip`, is an interaction event a
+/// superseding rotation replaced: it chains to a stored event of `prefix` at
+/// the previous sequence number that is not the KEL's.
+fn is_superseded(
+    serder: &Serder,
+    tip: &Kever,
+    prefix: &str,
+    sn: u64,
+    store: &dyn KeriStore,
+) -> Result<bool, KeriError> {
+    let prior = serder
+        .sad()
+        .get("p")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if prior.is_empty() || prior == tip.state().last_event_digest {
+        return Ok(false);
+    }
+    let not_superseded = || {
+        KeriError::Core(CoreError::Validation(format!(
+            "stored event at sn {sn} for {prefix} chains to {prior}, which is neither the KEL's \
+             event before it nor one a rotation superseded"
+        )))
+    };
+    if serder.ilk()? != "ixn" {
+        return Err(not_superseded());
+    }
+    let replaced = store
+        .get_event(prior)?
+        .ok_or_else(not_superseded)
+        .and_then(|raw| Ok(Serder::from_raw(&raw)?))?;
+    if replaced.said()? != prior
+        || replaced.verify_said("E").is_err()
+        || replaced.prefix()? != prefix
+        || Some(replaced.sn()?) != sn.checked_sub(1)
+    {
+        return Err(not_superseded());
+    }
+    Ok(true)
+}
+
+/// Replay the stored KEL of `prefix` up to and including `until`.
+fn replay_kel(prefix: &str, store: &dyn KeriStore, until: u64) -> Result<Option<Kever>, KeriError> {
     let kel = store.get_kel(prefix)?;
     let mut kever: Option<Kever> = None;
     for (expected_sn, (sn, said)) in (0u64..).zip(kel) {
+        if sn > until {
+            break;
+        }
         if sn != expected_sn {
             return Err(KeriError::Core(CoreError::OutOfOrder {
                 expected: expected_sn,
@@ -126,7 +201,12 @@ pub fn load_kever(prefix: &str, store: &dyn KeriStore) -> Result<Option<Kever>, 
                 let verfers = verfers_from_serder(&serder)?;
                 kever = Some(Kever::new(&serder, &sigs, &verfers)?);
             }
-            Some(k) => k.update(&serder, &sigs)?,
+            Some(k) => {
+                if is_superseded(&serder, k, prefix, sn, store)? {
+                    break;
+                }
+                k.update(&serder, &sigs)?;
+            }
         }
     }
     Ok(kever)
@@ -815,5 +895,196 @@ mod tests {
         process_message(&rct_msg, &verifier_store, &mut kevers).unwrap();
         assert!(verifier_store.get_receipts(&ctrl_said).unwrap().is_some());
         assert_eq!(kevers[ctrl.prefix()].sn(), 0);
+    }
+}
+
+/// A KEL with a recovery: `k = [R0]`, `n = [H(R1), H(K)]`. R0 signs ixn 1, 2
+/// and 3; the recovery key K rotates at sn 2, superseding ixn 2 and 3; K then
+/// signs a new ixn 3 after the rotation.
+#[cfg(test)]
+pub(crate) mod recovery_fixture {
+    use crate::controller::{ControllerState, Inception, KeySigner, NextKey, Rotation, incept};
+    use crate::hab::SignedEvent;
+    use affinidi_keri_core::threshold::Threshold;
+    use affinidi_keri_crypto::{Salter, Signer};
+
+    pub(crate) struct RecoveryKel {
+        pub prefix: String,
+        pub icp: SignedEvent,
+        pub ixn1: SignedEvent,
+        pub ixn2: SignedEvent,
+        pub ixn3: SignedEvent,
+        pub rot2: SignedEvent,
+        pub ixn3_after: SignedEvent,
+        /// A different ixn at sn 1, signed by R0 (a fork by the retired key).
+        pub ixn1_fork: SignedEvent,
+    }
+
+    fn key(seed: u8) -> Signer {
+        Salter::new("0A", vec![seed; 16])
+            .unwrap()
+            .signer("A", "0", "low", true)
+            .unwrap()
+    }
+
+    fn pk(s: &Signer) -> String {
+        s.public_key().unwrap()
+    }
+
+    fn nt() -> Threshold {
+        Threshold::from_json_value(&serde_json::json!([["1/2", "1"]])).unwrap()
+    }
+
+    fn ixn(state: &ControllerState, signer: &Signer, tag: &str) -> (SignedEvent, ControllerState) {
+        let anchor = affinidi_keri_core::sad::SadValue::from_json_value(
+            &serde_json::json!({ "d": format!("E{tag:_<43}") }),
+        );
+        let mut pending = state.interact(&[anchor]).unwrap();
+        pending.sign_with(signer as &dyn KeySigner).unwrap();
+        pending.finish().unwrap()
+    }
+
+    pub(crate) fn build() -> RecoveryKel {
+        let (r0, r1, k, r2, k2) = (key(1), key(2), key(3), key(4), key(5));
+        let mut pending = incept(&Inception::new(
+            vec![pk(&r0)],
+            Threshold::Simple(1),
+            vec![NextKey::PublicKey(pk(&r1)), NextKey::PublicKey(pk(&k))],
+            nt(),
+        ))
+        .unwrap();
+        pending.sign_with(&r0 as &dyn KeySigner).unwrap();
+        let (icp, s0) = pending.finish().unwrap();
+        let (ixn1, s1) = ixn(&s0, &r0, "one");
+        let (ixn1_fork, _) = ixn(&s0, &r0, "fork");
+        let (ixn2, s2) = ixn(&s1, &r0, "two");
+        let (ixn3, _) = ixn(&s2, &r0, "three");
+        let mut pending = s1
+            .rotate(
+                &[pk(&r1), pk(&k)],
+                &Rotation::new(
+                    Threshold::Simple(1),
+                    vec![NextKey::PublicKey(pk(&r2)), NextKey::PublicKey(pk(&k2))],
+                    nt(),
+                ),
+            )
+            .unwrap();
+        pending.sign_with(&k as &dyn KeySigner).unwrap();
+        let (rot2, s_rot) = pending.finish().unwrap();
+        let (ixn3_after, _) = ixn(&s_rot, &k, "after");
+        RecoveryKel {
+            prefix: s0.prefix.clone(),
+            icp,
+            ixn1,
+            ixn2,
+            ixn3,
+            rot2,
+            ixn3_after,
+            ixn1_fork,
+        }
+    }
+}
+
+#[cfg(test)]
+mod superseded_tests {
+    use super::*;
+    use affinidi_keri_db::lmdb::LmdbStore;
+
+    fn temp_store() -> (tempfile::TempDir, LmdbStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LmdbStore::open(dir.path()).unwrap();
+        (dir, store)
+    }
+
+    /// Write `event` the way `store_event` did before it dropped superseded
+    /// entries: over the KEL and first-seen entries at its sn, nothing else.
+    fn legacy_store(store: &LmdbStore, prefix: &str, sn: u64, composed: &[u8]) {
+        let (parsed, _) = parser::parse_next(composed).unwrap();
+        let said = parsed.serder.said().unwrap();
+        let sigs: String = parsed
+            .controller_sigs()
+            .iter()
+            .map(|s| s.qb64().unwrap())
+            .collect();
+        store.put_event(&said, parsed.serder.raw()).unwrap();
+        store.put_signatures(&said, sigs.as_bytes()).unwrap();
+        store.append_kel(prefix, sn, &said).unwrap();
+        store.put_first_seen(prefix, sn, &said).unwrap();
+    }
+
+    #[test]
+    fn a_recovery_drops_the_events_it_supersedes_from_the_store() {
+        let kel = recovery_fixture::build();
+        let (_dir, store) = temp_store();
+        let mut kevers = HashMap::new();
+        for e in [&kel.icp, &kel.ixn1, &kel.ixn2, &kel.ixn3, &kel.rot2] {
+            process_message(&e.composed, &store, &mut kevers).unwrap();
+        }
+        assert_eq!(kevers[&kel.prefix].sn(), 2);
+        let saids: Vec<String> = store
+            .get_kel(&kel.prefix)
+            .unwrap()
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(
+            saids,
+            [
+                kel.icp.said.clone(),
+                kel.ixn1.said.clone(),
+                kel.rot2.said.clone()
+            ]
+        );
+
+        // The rebuilt key state is the rotation's, and the KEL continues.
+        let rebuilt = load_kever(&kel.prefix, &store).unwrap().unwrap();
+        assert_eq!(rebuilt.state().said, kel.rot2.said);
+        let mut fresh = HashMap::new();
+        process_message(&kel.ixn3_after.composed, &store, &mut fresh).unwrap();
+        assert_eq!(fresh[&kel.prefix].sn(), 3);
+    }
+
+    /// Known limit of #38: a store that still holds the superseded ixn 3
+    /// above the rotation could not be rebuilt, bricking the prefix.
+    #[test]
+    fn a_legacy_store_with_superseded_entries_still_rebuilds() {
+        let kel = recovery_fixture::build();
+        let (_dir, store) = temp_store();
+        for (sn, e) in [&kel.icp, &kel.ixn1, &kel.ixn2, &kel.ixn3]
+            .into_iter()
+            .enumerate()
+        {
+            legacy_store(&store, &kel.prefix, sn as u64, &e.composed);
+        }
+        legacy_store(&store, &kel.prefix, 2, &kel.rot2.composed);
+        assert_eq!(store.get_kel(&kel.prefix).unwrap().len(), 4);
+
+        let rebuilt = load_kever(&kel.prefix, &store).unwrap().unwrap();
+        assert_eq!(rebuilt.sn(), 2);
+        assert_eq!(rebuilt.state().said, kel.rot2.said);
+
+        // The next event after the rotation is accepted over the stale entry.
+        let mut kevers = HashMap::new();
+        process_message(&kel.ixn3_after.composed, &store, &mut kevers).unwrap();
+        assert_eq!(
+            store.get_kel_said(&kel.prefix, 3).unwrap().unwrap(),
+            kel.ixn3_after.said
+        );
+        assert_eq!(load_kever(&kel.prefix, &store).unwrap().unwrap().sn(), 3);
+    }
+
+    /// An entry that chains to no event the KEL replaced is not superseded:
+    /// the rebuild still fails closed.
+    #[test]
+    fn an_entry_that_chains_to_nothing_known_is_refused() {
+        let kel = recovery_fixture::build();
+        let (_dir, store) = temp_store();
+        // ixn 3 sits above the rotation, with ixn 2 (its prior) never stored.
+        legacy_store(&store, &kel.prefix, 0, &kel.icp.composed);
+        legacy_store(&store, &kel.prefix, 1, &kel.ixn1.composed);
+        legacy_store(&store, &kel.prefix, 2, &kel.rot2.composed);
+        legacy_store(&store, &kel.prefix, 3, &kel.ixn3.composed);
+        let err = load_kever(&kel.prefix, &store).unwrap_err().to_string();
+        assert!(err.contains("neither the KEL's event"), "{err}");
     }
 }

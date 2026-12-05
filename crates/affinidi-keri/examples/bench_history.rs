@@ -166,7 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let judge_dir = tempfile::tempdir()?;
     let judge_store = LmdbStore::open_with_config(judge_dir.path(), &bench_config)?;
 
-    let mut judge = Judge::new(Box::new(judge_store));
+    let mut judge = Judge::new(Box::new(judge_store))?;
 
     let judge_start = Instant::now();
 

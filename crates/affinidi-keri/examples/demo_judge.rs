@@ -146,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let judge_dir = tempfile::tempdir()?;
     let judge_store = LmdbStore::open(judge_dir.path())?;
-    let mut judge = Judge::new(Box::new(judge_store));
+    let mut judge = Judge::new(Box::new(judge_store))?;
 
     let prefix = hab1.prefix().to_string();
 

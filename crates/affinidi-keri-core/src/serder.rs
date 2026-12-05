@@ -377,6 +377,12 @@ fn serialize_value(
     }
 }
 
+/// How deeply maps and arrays may nest in a CBOR or MessagePack body:
+/// serde_json's limit, which a JSON body and a native one are held to. The
+/// libraries' own defaults (256 for ciborium, 1024 for rmp-serde) let a small
+/// untrusted message cost that many stack frames.
+const MAX_NESTING: usize = 128;
+
 /// Deserialize bytes to a crate::sad::SadValue from the specified format.
 fn deserialize_value(
     data: &[u8],
@@ -385,10 +391,14 @@ fn deserialize_value(
     match kind {
         SerializationKind::Json => serde_json::from_slice(data).map_err(CoreError::Json),
         SerializationKind::Cbor => {
-            ciborium::from_reader(data).map_err(|e| CoreError::Cbor(e.to_string()))
+            ciborium::de::from_reader_with_recursion_limit(data, MAX_NESTING)
+                .map_err(|e| CoreError::Cbor(e.to_string()))
         }
         SerializationKind::MsgPack => {
-            rmp_serde::from_slice(data).map_err(|e| CoreError::MsgPack(e.to_string()))
+            let mut de = rmp_serde::Deserializer::from_read_ref(data);
+            de.set_max_depth(MAX_NESTING);
+            serde::Deserialize::deserialize(&mut de)
+                .map_err(|e: rmp_serde::decode::Error| CoreError::MsgPack(e.to_string()))
         }
         SerializationKind::Cesr => Ok(crate::native::load(data)?.0),
     }
@@ -397,6 +407,25 @@ fn deserialize_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (KERI-D01): MessagePack and CBOR bodies nested to the
+    /// libraries' limits (1024 and 256) rather than JSON's 128.
+    #[test]
+    fn binary_bodies_nest_no_deeper_than_json() {
+        let nested = |depth: usize| {
+            let mut v = serde_json::json!(0);
+            for _ in 0..depth {
+                v = serde_json::json!([v]);
+            }
+            crate::sad::SadValue::from_json_value(&serde_json::json!({ "a": v }))
+        };
+        for kind in [SerializationKind::MsgPack, SerializationKind::Cbor] {
+            let ok = serialize_value(&nested(MAX_NESTING - 2), kind).unwrap();
+            assert!(deserialize_value(&ok, kind).is_ok(), "{kind:?}");
+            let deep = serialize_value(&nested(MAX_NESTING + 1), kind).unwrap();
+            assert!(deserialize_value(&deep, kind).is_err(), "{kind:?}");
+        }
+    }
 
     /// Regression (KERI-B002): a version-shaped token before `v` decided the
     /// message's size and protocol.

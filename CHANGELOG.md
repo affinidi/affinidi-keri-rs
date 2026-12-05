@@ -41,8 +41,55 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refused before it is signed; `Hab::resume` refuses key generations the
   type cannot reach.
 
+- **The `Judge` keeps its verdicts across restarts** (KERI-03,
+  `affinidi-keri`, `affinidi-keri-db`). Duplicity flags and the Duplicitous
+  Event Log are persisted through the store and loaded by `Judge::new`; a
+  restarted Judge still refuses a duplicitous prefix and still holds the
+  evidence.
+- **The `Judge` verifies a conflicting event against the key state at its
+  own sequence number** (KERI-B006), replayed from the stored KEL, not the
+  current one, so a fork signed by a key a later rotation retired is
+  recorded as duplicity. A rotation that validly supersedes interaction
+  events (KERI recovery) is accepted rather than refused, and a replay of an
+  event a recovery superseded is `DuplicateAccepted`.
+- **A recovery no longer bricks a stored prefix** (`affinidi-keri`,
+  `affinidi-keri-db`). `KeriStore::store_event` makes the event the KEL's
+  tip, dropping the KEL and first-seen entries above it (the interaction
+  events a superseding rotation replaced). `direct::load_kever` rebuilds a
+  store written before this, which still holds them: an entry that chains to
+  an event the KEL replaced, and everything after it, is not part of the log.
+  An entry that chains to nothing known still fails the rebuild.
+- **`IssuerLog::replay` enforces the witness threshold** (KERI-D03,
+  `affinidi-keri-core`): an event whose key state has `bt > 0` needs valid
+  signatures from `bt` of its backers (attached witness signatures, receipt
+  couples, or an `rct` in the stream).
+- **CBOR and MessagePack bodies nest at most 128 levels** (KERI-D01), as JSON
+  and native bodies do; rmp-serde allowed 1024 and ciborium 256.
+- **A non-transferable basic prefix with next keys is refused** (KERI-D04),
+  as keripy refuses it.
+- **Declared sizes and threshold weights use checked arithmetic** in the
+  native body reader (KERI-D05): an overflow is an error, not a panic or a
+  wrap.
+- **A malformed signature verifies as invalid** (KERI-D07,
+  `affinidi-keri-crypto`): `Verfer::verify` returns `Ok(false)` for a
+  signature of the wrong length or an unparseable ECDSA signature, so one bad
+  signature no longer aborts a threshold the others meet.
+
 ### Changed (breaking)
 
+- `KeriStore` has three new required methods, `put_duplicity`,
+  `list_duplicitous` and `get_duplicity_records` (with the new
+  `affinidi_keri_db::DuplicityRecord`), and `store_event` /
+  `store_event_with_hab` remove the prefix's KEL and first-seen entries above
+  the stored event. `LmdbStore` creates its two new tables (`dups`, `dels`)
+  in an existing store on open; no migration is needed.
+- `Judge::new` returns `Result<Judge, KeriError>`: it fails if the persisted
+  duplicity state cannot be read. `DuplicityEvidence` derives `PartialEq`
+  and `Eq`.
+- `IssuerLog::replay` fails for a witnessed KEL whose events do not carry
+  their witness threshold of receipts.
+- `Kever::new` refuses a non-transferable basic prefix that commits to next
+  keys; CBOR and MessagePack bodies nested deeper than 128 fail to parse.
 - `CoreError` has a new variant, `NestingTooDeep { max }`.
 - `direct::process_parsed` / `process_message` and `Judge::process` return
   errors where they used to return success: an update with no key state, an

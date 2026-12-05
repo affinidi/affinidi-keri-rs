@@ -96,9 +96,12 @@ impl Verfer {
         let verifying_key = VerifyingKey::from_bytes(&key_bytes)
             .map_err(|_| CryptoError::InvalidKey("invalid Ed25519 public key".into()))?;
 
-        let sig_bytes: [u8; 64] = signature.try_into().map_err(|_| {
-            CryptoError::InvalidSignature("invalid Ed25519 signature length".into())
-        })?;
+        // A malformed signature is an invalid one, not an error: the bytes
+        // come from the message, and one bad signature must not abort a
+        // threshold check the others could meet.
+        let Ok(sig_bytes) = <[u8; 64]>::try_from(signature) else {
+            return Ok(false);
+        };
         let sig = Signature::from_bytes(&sig_bytes);
 
         match verifying_key.verify(message, &sig) {
@@ -114,8 +117,10 @@ impl Verfer {
         let verifying_key = VerifyingKey::from_sec1_bytes(self.matter.raw())
             .map_err(|_| CryptoError::InvalidKey("invalid secp256k1 public key".into()))?;
 
-        let sig = Signature::from_slice(signature)
-            .map_err(|_| CryptoError::InvalidSignature("invalid secp256k1 signature".into()))?;
+        // Malformed: invalid, not an error (see `verify_ed25519`).
+        let Ok(sig) = Signature::from_slice(signature) else {
+            return Ok(false);
+        };
 
         match verifying_key.verify(message, &sig) {
             Ok(()) => Ok(true),
@@ -130,8 +135,10 @@ impl Verfer {
         let verifying_key = VerifyingKey::from_sec1_bytes(self.matter.raw())
             .map_err(|_| CryptoError::InvalidKey("invalid secp256r1 public key".into()))?;
 
-        let sig = Signature::from_slice(signature)
-            .map_err(|_| CryptoError::InvalidSignature("invalid secp256r1 signature".into()))?;
+        // Malformed: invalid, not an error (see `verify_ed25519`).
+        let Ok(sig) = Signature::from_slice(signature) else {
+            return Ok(false);
+        };
 
         match verifying_key.verify(message, &sig) {
             Ok(()) => Ok(true),
@@ -235,6 +242,31 @@ mod tests {
         let verfer = Verfer::new("1AAJ", pubkey).unwrap();
         assert!(verfer.verify(message, &sig.to_bytes()).unwrap());
         assert!(!verfer.verify(b"wrong", &sig.to_bytes()).unwrap());
+    }
+
+    /// Regression (KERI-D07): a malformed ECDSA signature (an all-zero `r`
+    /// and `s`, or a wrong length) was an error, which aborted the whole
+    /// threshold check; it is an invalid signature.
+    #[test]
+    fn a_malformed_signature_is_invalid_not_an_error() {
+        let k1 = k256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let k1 = Verfer::new(
+            "1AAB",
+            k1.verifying_key().to_sec1_point(true).as_bytes().to_vec(),
+        )
+        .unwrap();
+        let r1 = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
+        let r1 = Verfer::new(
+            "1AAJ",
+            r1.verifying_key().to_sec1_point(true).as_bytes().to_vec(),
+        )
+        .unwrap();
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let ed = Verfer::new("D", ed.verifying_key().to_bytes().to_vec()).unwrap();
+        for verfer in [&k1, &r1, &ed] {
+            assert!(!verfer.verify(b"m", &[0u8; 64]).unwrap());
+            assert!(!verfer.verify(b"m", &[1u8; 10]).unwrap());
+        }
     }
 
     #[test]

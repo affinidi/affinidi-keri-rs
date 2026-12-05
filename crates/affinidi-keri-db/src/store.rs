@@ -1,5 +1,6 @@
 //! Abstract storage trait for KERI data.
 
+use crate::duplicity::DuplicityRecord;
 use crate::error::DbError;
 
 /// Abstract storage interface for KERI event logs, state, and associated data.
@@ -11,6 +12,7 @@ use crate::error::DbError;
 /// - Receipts: non-transferable and transferable receipts
 /// - Escrow: out-of-order and partially-signed events
 /// - Identifier metadata: hab configuration and management data
+/// - Duplicity: the prefixes a Judge found duplicitous and its evidence (DEL)
 pub trait KeriStore: Send + Sync {
     // --- Event storage ---
 
@@ -114,10 +116,36 @@ pub trait KeriStore: Send + Sync {
     /// Get the latest sequence number for a prefix.
     fn latest_sn(&self, prefix: &str) -> Result<Option<u64>, DbError>;
 
+    // --- Duplicity ---
+
+    /// Flag `prefix` as duplicitous and, when `evidence` is given, add it to
+    /// the Duplicitous Event Log, in one transaction.
+    ///
+    /// Idempotent: recording the same flag, or evidence for the same
+    /// `(prefix, sn, duplicitous_said)`, again changes nothing. A flag is
+    /// never cleared through this trait.
+    fn put_duplicity(
+        &self,
+        prefix: &str,
+        evidence: Option<&DuplicityRecord>,
+    ) -> Result<(), DbError>;
+
+    /// The prefixes flagged duplicitous.
+    fn list_duplicitous(&self) -> Result<Vec<String>, DbError>;
+
+    /// The Duplicitous Event Log, ordered by prefix, then sequence number, then
+    /// conflicting SAID; at most `limit` records.
+    fn get_duplicity_records(&self, limit: usize) -> Result<Vec<DuplicityRecord>, DbError>;
+
     // --- Batch operations ---
 
     /// Store an event with its KEL entry, first-seen record, and optional signatures
     /// in a single atomic operation.
+    ///
+    /// The event becomes the tip of the prefix's KEL: any KEL and first-seen
+    /// entries for `prefix` above `sn` are removed in the same transaction.
+    /// They can only be interaction events a superseding rotation at `sn`
+    /// (or an event after one) replaced, and are no longer part of the log.
     ///
     /// # Safety
     /// Implementations **must** perform all writes within a single transaction.
