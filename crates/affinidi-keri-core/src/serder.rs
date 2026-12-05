@@ -181,6 +181,21 @@ impl Serder {
         // Deserialize to a JSON value
         let sad = deserialize_value(msg_bytes, kind)?;
 
+        // The size that cut the message came from the first version-shaped
+        // token in the window. It must be the message's own `v` field, or a
+        // token placed before `v` would decide where this message ends.
+        if let Some(ref scanned) = version {
+            let declared = sad
+                .get("v")
+                .and_then(|v| v.as_str())
+                .and_then(|vs| Version::parse_str(vs).ok());
+            if declared.as_ref() != Some(scanned) {
+                return Err(CoreError::InvalidVersion(
+                    "the message's size was not read from its own `v` field".into(),
+                ));
+            }
+        }
+
         // If we didn't get the version from raw scanning, try from the parsed SAD
         let version = version.or_else(|| {
             sad.get("v")
@@ -382,6 +397,28 @@ fn deserialize_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (KERI-B002): a version-shaped token before `v` decided the
+    /// message's size and protocol.
+    #[test]
+    fn a_version_token_before_v_is_refused() {
+        let build = |decoy: &str| {
+            let template =
+                format!("{{{decoy}\"v\":\"KERI10JSON000000_\",\"t\":\"rpy\",\"d\":\"x\"}}");
+            let size = format!("{:06x}", template.len());
+            template.replace("000000", &size)
+        };
+        // Control: the size comes from `v`.
+        let plain = build("");
+        assert!(Serder::from_raw(plain.as_bytes()).is_ok());
+
+        let decoy = build("\"a\":\"ACDC10JSON000000_\",");
+        let result = Serder::from_raw(decoy.as_bytes());
+        assert!(
+            matches!(result, Err(CoreError::InvalidVersion(_))),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn test_serder_new_json() {

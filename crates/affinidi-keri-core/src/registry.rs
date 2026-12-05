@@ -435,8 +435,38 @@ fn schema_said(sad: &SadValue) -> Option<String> {
     }
 }
 
+/// A registry event of either TEL family: 1.x `vcp`/`vrt`/`iss`/`rev`/`bis`/
+/// `brv`, or 2.x `rip`/`bup`/`upd`.
+fn is_registry_event(msg: &ParsedMessage) -> bool {
+    (is_keri(msg)
+        && matches!(
+            ilk_of(msg),
+            Some("vcp" | "vrt" | "iss" | "rev" | "bis" | "brv")
+        ))
+        || (is_acdc(msg) && matches!(ilk_of(msg), Some("rip" | "bup" | "upd")))
+}
+
+/// The digest a digest-only seal names: a bare SAID string, or an object
+/// with `d` alone (keripy's `sealDigests`).
+fn digest_only_seal(seal: &SadValue) -> Option<&str> {
+    match seal {
+        SadValue::String(s) => Some(s),
+        SadValue::Object(obj) if obj.len() == 1 => obj.get("d").and_then(|v| v.as_str()),
+        _ => None,
+    }
+}
+
 /// Every registry event the issuer's KEL anchors (as far as the read sees)
 /// must be in the stream.
+///
+/// A seal that says what it anchors (`{s, d}`, or `{i, s, d}` naming a
+/// registry or credential the stream shows) is checked directly. A
+/// digest-only seal (bare SAID or `{d}`) does not say what it anchors, so it
+/// is attributed by the issuer's own practice: once the issuer has anchored a
+/// registry event of this stream digest-only, every later digest-only seal it
+/// makes may be a registry event too, and one whose event is not in the
+/// stream fails the read rather than letting a withheld update (say, a
+/// revocation) go unseen.
 fn check_anchored_events_present(
     stream: &[ParsedMessage],
     log: &IssuerLog,
@@ -453,9 +483,34 @@ fn check_anchored_events_present(
         })
         .flatten()
         .collect();
+    let registry_saids: Vec<&str> = stream
+        .iter()
+        .filter(|m| is_registry_event(m))
+        .filter_map(said_of)
+        .collect();
+    // The first KEL event that anchors one of the stream's registry events
+    // by digest alone: from there on, digest-only seals are attributable.
+    let digest_only_from = log
+        .visible()
+        .find(|e| {
+            e.seals
+                .iter()
+                .filter_map(digest_only_seal)
+                .any(|d| registry_saids.contains(&d))
+        })
+        .map(|e| e.sn);
 
     for event in log.visible() {
         for seal in &event.seals {
+            if let Some(d) = digest_only_seal(seal) {
+                if digest_only_from.is_some_and(|from| event.sn >= from) && !present(d) {
+                    return Err(RegistryError::MissingAnchoredEvent {
+                        digest: d.to_string(),
+                        sn: event.sn,
+                    });
+                }
+                continue;
+            }
             let Some(obj) = seal.as_object() else {
                 continue;
             };
@@ -1048,5 +1103,80 @@ mod v2 {
             }
         }
         recompute(&copy, "d", code, kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+
+    const FIXTURES: &str = "tests/fixtures/keripy-v2-registries";
+    const ISSUER: &str = "EMlmLWeZQmzPb-a7gSlFP3XiWhsbXWO8cyx-K5tM9LaL";
+    const SCHEMA: &str = "EF9Iy-vwD8GRKghnzHHGwAA6sC0VEWNtZ2Sf4tfd4IAA";
+
+    /// A keripy fixture's stream and issuer log, with every seal of the log
+    /// rewritten digest-only by `rewrite` (keripy's `sealDigests` shape).
+    fn digest_only(name: &str, rewrite: fn(&str) -> SadValue) -> (Vec<ParsedMessage>, IssuerLog) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(FIXTURES)
+            .join(format!("{name}.cesr"));
+        let stream = parser::parse_all(&std::fs::read(path).unwrap()).unwrap();
+        let mut log = IssuerLog::replay(&stream, ISSUER).unwrap();
+        for event in &mut log.events {
+            for seal in &mut event.seals {
+                if let Some(d) = seal.get("d").and_then(|v| v.as_str()) {
+                    *seal = rewrite(d);
+                }
+            }
+        }
+        (stream, log)
+    }
+
+    fn bare(d: &str) -> SadValue {
+        SadValue::String(d.to_string())
+    }
+
+    fn d_only(d: &str) -> SadValue {
+        let mut obj = SadValue::object();
+        obj.as_object_mut()
+            .unwrap()
+            .insert("d".to_string(), SadValue::String(d.to_string()));
+        obj
+    }
+
+    fn status(stream: &[ParsedMessage], log: &IssuerLog) -> Result<Status, RegistryError> {
+        let found = designations(stream, log, SCHEMA)?;
+        assert!(found.rejected.is_empty(), "rejected {:?}", found.rejected);
+        assert_eq!(found.credentials.len(), 1);
+        Ok(found.credentials[0].status)
+    }
+
+    /// Control: the whole stream, anchored digest-only, reads as revoked,
+    /// and a digest-only seal of something else made before the registry is
+    /// not taken for a registry event.
+    #[test]
+    fn digest_only_anchors_read_the_full_stream() {
+        for rewrite in [bare as fn(&str) -> SadValue, d_only] {
+            let (stream, mut log) = digest_only("v2-revoked", rewrite);
+            log.events[0]
+                .seals
+                .push(bare("EUnrelatedDigest_____________________________"));
+            assert_eq!(status(&stream, &log).unwrap(), Status::Revoked);
+        }
+    }
+
+    /// Regression (KERI-B001): with the revoking update withheld, a stream
+    /// anchored by bare SAIDs or `{d}` seals read as issued.
+    #[test]
+    fn a_withheld_digest_only_revocation_fails_the_read() {
+        for rewrite in [bare as fn(&str) -> SadValue, d_only] {
+            let (stream, log) = digest_only("v2-revocation-withheld", rewrite);
+            let result = status(&stream, &log);
+            assert!(
+                matches!(result, Err(RegistryError::MissingAnchoredEvent { .. })),
+                "{result:?}"
+            );
+        }
     }
 }

@@ -437,9 +437,33 @@ impl Hab {
         let new_sn = self.sn + 1;
         let current_gen = self.key_gen;
 
-        // New signing keys come from the pre-rotated next keys
-        // (the current next_signers become the new signers)
-        let new_signers = std::mem::take(&mut self.next_signers);
+        // The backer set this rotation results in: remove, then add. A
+        // threshold above it is a rotation no verifier accepts, so it is
+        // refused before anything is signed or stored.
+        let mut new_backers: Vec<String> = self
+            .backers
+            .iter()
+            .filter(|b| !config.backers_remove.contains(b))
+            .cloned()
+            .collect();
+        for b in &config.backers_add {
+            if !new_backers.contains(b) {
+                new_backers.push(b.clone());
+            }
+        }
+        if self.backer_threshold > new_backers.len() {
+            return Err(KeriError::Config(format!(
+                "backer threshold {} exceeds the {} backers this rotation leaves",
+                self.backer_threshold,
+                new_backers.len()
+            )));
+        }
+
+        // New signing keys come from the pre-rotated next keys (the current
+        // next_signers become the new signers). Borrowed, not taken: until
+        // the event is stored any step may fail, and the Hab must then still
+        // hold its pre-rotated keys.
+        let new_signers = &self.next_signers;
 
         // Generate new next keys
         let next_gen = current_gen + 1;
@@ -522,7 +546,7 @@ impl Hab {
         // outgoing keys is not what KERI defines and is not what keripy
         // accepts: possession of the pre-rotated keys is the whole proof of
         // authority to rotate.
-        let (sig_bytes, composed) = sign_and_compose(&serder, &new_signers)?;
+        let (sig_bytes, composed) = sign_and_compose(&serder, new_signers)?;
 
         // Store event, KEL, first-seen, signatures in one transaction
         if let Some(persist) = persist {
@@ -536,9 +560,8 @@ impl Hab {
             })?;
         }
 
-        // Update internal state
-        self.signers = new_signers;
-        self.next_signers = new_next_signers;
+        // Update internal state, now that nothing can fail
+        self.signers = std::mem::replace(&mut self.next_signers, new_next_signers);
         self.last_said = computed_said.clone();
         self.sn = new_sn;
         self.key_gen = next_gen + 1;
@@ -546,14 +569,7 @@ impl Hab {
         // sit at the generation the previous state called `next_gen`.
         self.signer_gen = self.next_gen;
         self.next_gen = next_gen;
-
-        // Update backers: remove then add
-        self.backers.retain(|b| !config.backers_remove.contains(b));
-        for b in &config.backers_add {
-            if !self.backers.contains(b) {
-                self.backers.push(b.clone());
-            }
-        }
+        self.backers = new_backers;
 
         Ok(SignedEvent {
             said: computed_said,
@@ -610,9 +626,29 @@ impl Hab {
     /// would. Nothing is read from a store — the caller decides where the state
     /// and the salt were kept.
     ///
+    /// The generations must be ones this type can reach: `(0, 1, 2)` after
+    /// inception, and after `r` rotations `key_gen = 2 + 2r`, the next keys
+    /// at `key_gen - 1` and the current keys at `key_gen - 3`. Anything else
+    /// is a tampered or corrupt state, which would sign with the wrong keys
+    /// or rotate back into an earlier, already-exposed generation.
+    ///
     /// # Errors
-    /// Returns [`KeriError`] if the salt or the derived keys are unusable.
+    /// Returns [`KeriError`] if the generations are inconsistent, or the salt
+    /// or the derived keys are unusable.
     pub fn resume(state: &HabState, salt: &[u8]) -> Result<Self, KeriError> {
+        let incepted = state.signer_gen == 0 && state.next_gen == 1 && state.key_gen == 2;
+        let rotated = state.key_gen >= 4
+            && state.key_gen.is_multiple_of(2)
+            && state.next_gen == state.key_gen - 1
+            && state.signer_gen == state.key_gen - 3;
+        if !(incepted || rotated) || (rotated && state.sn == 0) {
+            return Err(KeriError::Config(format!(
+                "inconsistent key generations in persisted state for '{}': \
+                 signer_gen {}, next_gen {}, key_gen {} at sn {}",
+                state.name, state.signer_gen, state.next_gen, state.key_gen, state.sn
+            )));
+        }
+
         let salter = Salter::new("0A", salt.to_vec())?;
 
         let derive = |generation: usize, count: usize| -> Result<Vec<Signer>, KeriError> {
@@ -912,6 +948,99 @@ mod tests {
     fn temp_store() -> LmdbStore {
         let dir = tempfile::tempdir().unwrap();
         LmdbStore::open(dir.path()).unwrap()
+    }
+
+    /// Regression (KERI-B003): a rotation that failed to persist emptied the
+    /// Hab's pre-rotated keys, so the next rotation installed no keys.
+    #[test]
+    fn test_failed_rotation_leaves_hab_rotatable() {
+        let config = InceptionConfig::builder().salt(vec![0x07u8; 16]).build();
+        let (mut hab, _) = Hab::incept_event("alice", &config).unwrap();
+        let (mut twin, _) = Hab::incept_event("alice", &config).unwrap();
+
+        let fail =
+            |_: &Write<'_>| -> Result<(), KeriError> { Err(KeriError::Config("disk full".into())) };
+        assert!(
+            hab.rotate_inner(&RotationConfig::default(), Some(&fail))
+                .is_err()
+        );
+        assert_eq!(hab.sn(), 0);
+
+        let after_failure = hab.rotate_event(&RotationConfig::default()).unwrap();
+        let clean = twin.rotate_event(&RotationConfig::default()).unwrap();
+        assert_eq!(after_failure.raw, clean.raw);
+        assert!(!hab.signers().is_empty());
+    }
+
+    /// Regression (KERI-B004): a rotation leaving fewer backers than the
+    /// threshold was signed and persisted.
+    #[test]
+    fn test_rotation_below_backer_threshold_is_refused() {
+        let backers = vec![
+            "BBilc4-L3tFUnfM_wJr4S4OJanAv_VmF_dJNN6vkf2Ha".to_string(),
+            "BLskRTInXnMxWaGqcpSyMgo0nYbalW99cGZESrz3zapM".to_string(),
+        ];
+        let config = InceptionConfig::builder()
+            .salt(vec![0x08u8; 16])
+            .backer_threshold(2)
+            .backers(backers.clone())
+            .build();
+        let store = temp_store();
+        let (mut hab, _) = Hab::incept("alice", &config, &store).unwrap();
+        let prefix = hab.prefix().to_string();
+
+        let drop_one = RotationConfig {
+            backers_remove: vec![backers[0].clone()],
+            ..RotationConfig::default()
+        };
+        assert!(matches!(
+            hab.rotate(&drop_one, &store),
+            Err(KeriError::Config(_))
+        ));
+        assert_eq!(hab.sn(), 0);
+        assert_eq!(store.get_kel(&prefix).unwrap().len(), 1);
+
+        // Replacing the backer keeps the threshold met.
+        let replace = RotationConfig {
+            backers_remove: vec![backers[0].clone()],
+            backers_add: vec!["BIKKuvBwpmDVA4Ds-EpL5bt9OqPzWPja2LigFYZN2YfX".to_string()],
+            ..RotationConfig::default()
+        };
+        hab.rotate(&replace, &store).unwrap();
+        assert_eq!(hab.sn(), 1);
+    }
+
+    /// Regression (KERI-B005): resume accepted any generation indices.
+    #[test]
+    fn test_resume_refuses_inconsistent_generations() {
+        let salt = vec![0x09u8; 16];
+        let config = InceptionConfig::builder().salt(salt.clone()).build();
+        let (mut hab, _) = Hab::incept_event("alice", &config).unwrap();
+        assert!(Hab::resume(&hab.state(), &salt).is_ok());
+        hab.rotate_event(&RotationConfig::default()).unwrap();
+        hab.rotate_event(&RotationConfig::default()).unwrap();
+        let good = hab.state();
+        assert!(Hab::resume(&good, &salt).is_ok());
+
+        // Rolled back to a past generation, or current keys moved.
+        for tamper in [
+            |s: &mut HabState| s.key_gen -= 2,
+            |s: &mut HabState| s.signer_gen = s.next_gen,
+            |s: &mut HabState| s.next_gen = 0,
+            |s: &mut HabState| {
+                s.signer_gen = 1;
+                s.next_gen = 3;
+                s.key_gen = 4;
+                s.sn = 0;
+            },
+        ] {
+            let mut bad = good.clone();
+            tamper(&mut bad);
+            assert!(
+                matches!(Hab::resume(&bad, &salt), Err(KeriError::Config(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
