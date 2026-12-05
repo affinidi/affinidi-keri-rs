@@ -104,17 +104,6 @@ impl ParsedMessage {
             .unwrap_or(&[])
     }
 
-    /// The witness signatures attached to this message, if any.
-    pub fn witness_sigs(&self) -> &[Siger] {
-        self.attachments
-            .iter()
-            .find_map(|a| match a {
-                Attachment::WitnessSigs(sigs) => Some(sigs.as_slice()),
-                _ => None,
-            })
-            .unwrap_or(&[])
-    }
-
     /// The seal source couples attached to this message, if any.
     ///
     /// A delegated event carries its delegator anchor here.
@@ -144,8 +133,8 @@ impl ParsedMessage {
 ///
 /// The stream is read as a stream of its own: it is in CESR genus 1.x unless
 /// it opens with a genus-version counter (`-_AAA…`), which this consumes
-/// (did:webs on KERI v2, P1). To keep the genus across calls, use
-/// [`parse_next_in`].
+/// (did:webs on KERI v2, P1). To keep the genus across messages, use
+/// [`parse_all`].
 ///
 /// Returns the parsed message and the number of bytes consumed.
 ///
@@ -154,21 +143,6 @@ impl ParsedMessage {
 pub fn parse_next(stream: &[u8]) -> Result<(ParsedMessage, usize), CoreError> {
     let mut genus = CounterTable::V1;
     parse_next_inner(stream, &mut genus)
-}
-
-/// Parse the next message in a stream whose genus so far is `genus`.
-///
-/// A genus-version counter before the message switches `genus`, and the
-/// message's attachments are read in the result, so pass the same `genus`
-/// back for the next message.
-///
-/// # Errors
-/// Returns `CoreError` if the stream cannot be parsed.
-pub fn parse_next_in(
-    stream: &[u8],
-    genus: &mut CounterTable,
-) -> Result<(ParsedMessage, usize), CoreError> {
-    parse_next_inner(stream, genus)
 }
 
 fn parse_next_inner(

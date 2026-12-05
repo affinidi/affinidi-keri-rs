@@ -96,8 +96,8 @@ impl Version {
     /// Create a new Version.
     ///
     /// A major version of 2 or above gets the genus version 2.0, which is what
-    /// a version 2 string must name; use [`with_genus`](Self::with_genus) to
-    /// name another.
+    /// a version 2 string must name; set [`genus`](Self::genus) to name
+    /// another.
     pub fn new(protocol: &str, major: u8, minor: u8, kind: SerializationKind, size: usize) -> Self {
         Self {
             protocol: protocol.to_string(),
@@ -118,12 +118,6 @@ impl Version {
     /// and size.
     pub fn default_v2(kind: SerializationKind, size: usize) -> Self {
         Self::new("KERI", 2, 0, kind, size)
-    }
-
-    /// The same version naming a different CESR genus version.
-    pub fn with_genus(mut self, major: u8, minor: u8) -> Self {
-        self.genus = Some((major, minor));
-        self
     }
 
     /// The length of this version's version string: 17 for version 1, 19

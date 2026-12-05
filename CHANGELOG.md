@@ -19,6 +19,15 @@ Public items nothing calls, here or in any known consumer.
 - `said::DEFAULT_DIGEST_CODE` (`affinidi-keri-core`), a constant nothing read.
 - `keys::sn_dg_key` (`affinidi-keri-db`), a key encoder no table uses.
 - `direct::KeyStateEntry` (`affinidi-keri`), a snapshot type nothing built.
+- `parser::parse_next_in` (`affinidi-keri-core`), which parsed one message
+  with a caller-held genus. `parse_next` reads one message as a stream of its
+  own; `parse_all` keeps the genus across the messages of a stream.
+- `ParsedMessage::witness_sigs` (`affinidi-keri-core`). The signatures remain
+  in `attachments` as `Attachment::WitnessSigs`.
+- `Version::with_genus` (`affinidi-keri-core`). Set the public `genus` field
+  instead.
+- `Inception::with_config_traits` (`affinidi-keri`). Set the public
+  `config_traits` field instead.
 
 ## [0.8.1] - 2026-11-11
 
