@@ -29,6 +29,15 @@ name: release
 #
 # Until step 2 is done for a crate, the auth step below falls back to a
 # `CARGO_REGISTRY_TOKEN` secret, which is not currently set on this repo.
+#
+# Least privilege. Nothing that compiles or runs the crates' code (or their
+# dependencies' build scripts and proc macros) runs where an OIDC token can be
+# minted: `verify` tests and `package` verify-builds the exact .crate
+# contents, both with a read-only token and no `id-token`. `publish` holds
+# `id-token: write` and only uploads (`cargo publish --no-verify`, which
+# compiles nothing), in the `release` environment, with no third-party action
+# but crates.io's own auth action. The GitHub release is a job of its own, the
+# only one with `contents: write`. Every action is pinned to a commit SHA.
 on:
   push:
     tags:
@@ -40,6 +49,9 @@ on:
         type: boolean
         default: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -49,14 +61,15 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # `merge-base --is-ancestor` below needs real history. The default
           # depth-1 clone has none, and fetching into a shallow repo stays
           # shallow, so the check would fail on a commit that is on `main`.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (branch head)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # A tag can be created on any commit, including one on a branch that was
       # never merged, and this workflow fires on the tag alone. Without this,
@@ -104,33 +117,55 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
 
-  publish:
+  # Builds each crate from its packaged contents, in dependency order, the
+  # unpublished workspace crates resolved from a local overlay registry. This
+  # is the verification `cargo publish` would otherwise run in the job that
+  # holds the OIDC token.
+  package:
     needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (branch head)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo package --workspace
+
+  publish:
+    needs: [verify, package]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' || inputs.dry_run == false
     # `release` matches the environment name the org's other Rust repos use,
     # and is the name that must be entered in each crate's Trusted Publishing
-    # configuration on crates.io.
+    # configuration on crates.io. Protect it in the repository settings
+    # (required reviewers, deployment tags `v*` only).
     environment: release
     permissions:
-      contents: write
+      contents: read
       id-token: write # required for OIDC trusted publishing
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The runner's preinstalled rustup, rather than another third-party
+      # action in the job that can mint a publishing token.
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
 
-      # Dependency order. Each crate must be visible in the registry index
-      # before the next one can resolve it, so wait for it rather than
-      # sleeping a fixed amount and hoping.
       # Mints a short-lived token from this run's OIDC identity. Non-fatal: a
       # crate whose Trusted Publishing is not configured yet falls back to the
       # CARGO_REGISTRY_TOKEN secret below.
       - name: Authenticate to crates.io (OIDC trusted publishing)
         id: auth
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         continue-on-error: true
 
+      # Dependency order. Each crate must be visible in the registry index
+      # before the next one can resolve it, so wait for it rather than
+      # sleeping a fixed amount and hoping. `--no-verify`: `package` above
+      # already built every crate from its packaged contents, and nothing
+      # here compiles code while the token exists.
       - name: Publish crates in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
@@ -157,18 +192,25 @@ jobs:
               echo "$pkg $VERSION already published, skipping"
             else
               echo "::group::publish $pkg $VERSION"
-              cargo publish -p "$pkg"
+              cargo publish -p "$pkg" --no-verify
               echo "::endgroup::"
             fi
             wait_for_index "$pkg" "$VERSION"
           done
 
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    permissions:
+      contents: write # create the GitHub release
+    steps:
       - name: GitHub release
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --notes "See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md)." \
             --verify-tag
