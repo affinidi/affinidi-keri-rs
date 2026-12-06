@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-06
+
+Security hardening from the SEC-4254 review: the CESR parser, direct mode and
+the `Judge` fail closed, and the `Judge` keeps its duplicity verdicts across
+restarts. Unused public API is removed.
+
 ### Security
 
 - **The CESR parser bounds attachment-group nesting** (`affinidi-keri-core`).
