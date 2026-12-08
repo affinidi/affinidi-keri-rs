@@ -119,7 +119,9 @@ pub trait KeriStore: Send + Sync {
     // --- Duplicity ---
 
     /// Flag `prefix` as duplicitous and, when `evidence` is given, add it to
-    /// the Duplicitous Event Log, in one transaction.
+    /// the Duplicitous Event Log, in one transaction. Evidence of a fork
+    /// signed only by retired keys ([`DuplicityRecord::retired_keys`]) is
+    /// added without flagging the prefix.
     ///
     /// Idempotent: recording the same flag, or evidence for the same
     /// `(prefix, sn, duplicitous_said)`, again changes nothing. A flag is

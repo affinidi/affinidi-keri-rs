@@ -3,9 +3,15 @@
 //! A Judge enforces the **first-seen policy**: for each `(prefix, sn)` pair it
 //! remembers the SAID of the first valid event it processed.  If a second,
 //! different-but-valid event arrives at the same `(prefix, sn)`, the Judge
-//! flags the prefix as **duplicitous** and records the evidence in the
-//! Duplicitous Event Log (DEL). Flags and evidence are persisted in the
-//! store, so a restarted Judge keeps its verdicts.
+//! records the evidence in the Duplicitous Event Log (DEL) and, if the
+//! conflicting event is signed by the identifier's current keys, flags the
+//! prefix as **duplicitous**. Flags and evidence are persisted in the store,
+//! so a restarted Judge keeps its verdicts.
+//!
+//! A conflicting event signed only by keys a later establishment event
+//! retired is recorded, but flags nothing: anyone who obtained a retired key
+//! can make one, and rotating away from a compromised key (KERI recovery)
+//! must not leave its holder able to brand the identifier duplicitous.
 
 use std::collections::{HashMap, HashSet};
 
@@ -42,6 +48,9 @@ pub struct DuplicityEvidence {
     pub first_seen_event: Vec<u8>,
     /// The raw serialized event body of the conflicting event.
     pub duplicitous_event: Vec<u8>,
+    /// The conflicting event is signed only by keys a later establishment
+    /// event retired: evidence, but the prefix is not flagged.
+    pub retired_keys: bool,
 }
 
 impl From<DuplicityRecord> for DuplicityEvidence {
@@ -53,6 +62,7 @@ impl From<DuplicityRecord> for DuplicityEvidence {
             duplicitous_said: r.duplicitous_said,
             first_seen_event: r.first_seen_event,
             duplicitous_event: r.duplicitous_event,
+            retired_keys: r.retired_keys,
         }
     }
 }
@@ -66,6 +76,7 @@ impl From<&DuplicityEvidence> for DuplicityRecord {
             duplicitous_said: e.duplicitous_said.clone(),
             first_seen_event: e.first_seen_event.clone(),
             duplicitous_event: e.duplicitous_event.clone(),
+            retired_keys: e.retired_keys,
         }
     }
 }
@@ -78,15 +89,24 @@ pub enum JudgeResult {
     Accepted(ProcessResult),
     /// The event is an idempotent replay of an already-accepted event.
     DuplicateAccepted,
-    /// The event is valid but conflicts with the first-seen event — duplicity!
+    /// The event is valid, conflicts with the first-seen event, and is signed
+    /// by the identifier's current keys: duplicity. The prefix is flagged.
     DuplicityDetected(DuplicityEvidence),
+    /// The event is valid at its sequence number and conflicts with the
+    /// first-seen event, but is signed only by keys a later establishment
+    /// event retired. The evidence is recorded; the prefix is not flagged
+    /// and the event is not accepted.
+    RetiredKeyFork(DuplicityEvidence),
 }
 
-/// Maximum number of duplicity evidence entries per prefix.
+/// Maximum number of duplicity evidence entries per prefix, of each kind
+/// (signed by current keys, or by retired ones).
 ///
-/// Once this many entries exist for a given prefix, further evidence for
-/// that prefix is dropped. This bounds memory even if many distinct
-/// conflicting events are generated before the early-exit check fires.
+/// Once this many entries of a kind exist for a given prefix, further
+/// evidence of that kind for the prefix is dropped. This bounds memory even
+/// if many distinct conflicting events are generated before the early-exit
+/// check fires, and forks by retired keys, which do not stop the prefix's
+/// events, cannot crowd out the evidence of a later duplicity.
 const MAX_DEL_PER_PREFIX: usize = 100;
 
 /// Maximum total duplicity evidence entries across all prefixes.
@@ -97,8 +117,9 @@ const MAX_DEL_TOTAL: usize = 10_000;
 
 /// A KERI Judge that enforces the first-seen policy and detects duplicity.
 ///
-/// Every prefix with an entry in `del` is in `duplicitous`; a prefix can be
-/// flagged without evidence once the DEL caps are reached. All mutations go
+/// Every prefix with an entry in `del` that is not by retired keys is in
+/// `duplicitous`; a prefix can be flagged without evidence once the DEL caps
+/// are reached. All mutations go
 /// through [`record_duplicity`](Self::record_duplicity), which persists the
 /// flag and the evidence through [`KeriStore::put_duplicity`];
 /// [`Judge::new`] loads them back.
@@ -111,11 +132,16 @@ const MAX_DEL_TOTAL: usize = 10_000;
 /// first time a prefix is touched, so a restarted Judge verifies events
 /// exactly as before and never accepts an event it has not verified. A
 /// conflicting event is verified against the key state at its own sequence
-/// number, replayed from the KEL, so a fork signed by a since-rotated key is
-/// still caught.
+/// number. After the last establishment event that is the current key state,
+/// at hand; before it, the key states earlier establishment events installed
+/// are rebuilt from the KEL once per establishment event, not per request.
 pub struct Judge {
     store: Box<dyn KeriStore>,
     kevers: HashMap<String, Kever>,
+    /// Per prefix, the key states later establishment events closed (see
+    /// [`direct::establishment_periods`]), with the SAID of the last
+    /// establishment event they were built under.
+    periods: HashMap<String, (String, Vec<Kever>)>,
     duplicitous: HashSet<String>,
     del: Vec<DuplicityEvidence>,
 }
@@ -136,10 +162,15 @@ impl Judge {
             .collect();
         // `put_duplicity` writes both together; keep the invariant even for a
         // store that does not.
-        duplicitous.extend(del.iter().map(|e| e.prefix.clone()));
+        duplicitous.extend(
+            del.iter()
+                .filter(|e| !e.retired_keys)
+                .map(|e| e.prefix.clone()),
+        );
         Ok(Self {
             store,
             kevers: HashMap::new(),
+            periods: HashMap::new(),
             duplicitous,
             del,
         })
@@ -155,8 +186,10 @@ impl Judge {
     ///    - `Some(different_said)` → a rotation that validly supersedes
     ///      interaction events (KERI recovery) is accepted; otherwise verify
     ///      the new event against the key state at its sequence number, and
-    ///      if valid, record duplicity evidence and return
-    ///      `DuplicityDetected`.
+    ///      if valid, record duplicity evidence. Signed by the current keys,
+    ///      the prefix is flagged (`DuplicityDetected`); signed only by keys
+    ///      a later establishment event retired, it is not
+    ///      (`RetiredKeyFork`).
     pub fn process(&mut self, data: &[u8]) -> Result<JudgeResult, KeriError> {
         // Parse once — reused for both inspection and processing.
         let (parsed, _consumed) = parser::parse_next(data)?;
@@ -248,9 +281,11 @@ impl Judge {
     /// Verify a conflicting event independently to confirm genuine duplicity.
     ///
     /// An update is verified as the next event of the KEL as it stood before
-    /// it: the key state after the stored event at `sn - 1`, replayed from
-    /// the store. The current key state would refuse a fork signed by keys a
-    /// later rotation retired, and the duplicity would go unrecorded.
+    /// it: the key state after the event at `sn - 1`. The current key state
+    /// would refuse a fork signed by keys a later rotation retired, and the
+    /// evidence would go unrecorded. Whether it flags the prefix depends on
+    /// who signed it: the current keys (duplicity), or only retired ones
+    /// (evidence only).
     fn verify_for_duplicity(
         &mut self,
         parsed: &ParsedMessage,
@@ -263,6 +298,10 @@ impl Judge {
         let ilk = serder.ilk()?;
 
         let controller_sigs = direct::extract_controller_sigs(&parsed.attachments);
+        let current = self
+            .kevers
+            .get(&prefix)
+            .ok_or_else(|| KeriError::NotFound(format!("no KEL for prefix {prefix}")))?;
 
         // Trial-verify the new event without committing to the store.
         match ilk.as_str() {
@@ -278,9 +317,13 @@ impl Judge {
                         "{ilk} at sn 0 for {prefix}"
                     )))
                 })?;
-                let kever = direct::load_kever_at(&prefix, self.store.as_ref(), before)?
-                    .ok_or_else(|| KeriError::NotFound(format!("no KEL for prefix {prefix}")))?;
-                kever.verify_update(serder, &controller_sigs)?;
+                // After the last establishment event the state is the current
+                // one, at hand. Only before it are earlier key states needed.
+                let base = match current.at(before) {
+                    Ok(base) => base,
+                    Err(_) => self.key_state_at(&prefix, before)?,
+                };
+                base.verify_update(serder, &controller_sigs)?;
             }
             _ => {
                 // Direct mode accepts no delegated KEL (`dip`), so a `dip` or
@@ -291,44 +334,87 @@ impl Judge {
             }
         }
 
-        // The new event is cryptographically valid — this is genuine duplicity.
+        // The new event is valid at its sequence number. If the current keys
+        // signed it, the controller as it now stands made two events at one
+        // sequence number: duplicity. If not, its keys were retired by a
+        // later establishment event, and whoever holds one of those (a thief,
+        // after a recovery rotation) could have made it.
+        let current = self
+            .kevers
+            .get(&prefix)
+            .ok_or_else(|| KeriError::NotFound(format!("no KEL for prefix {prefix}")))?;
+        let retired_keys = current.verify_sigs(serder.raw(), &controller_sigs).is_err();
+
         let first_seen_event = self.store.get_event(existing_said)?.ok_or_else(|| {
             KeriError::NotFound(format!(
                 "first-seen event {existing_said} missing from store"
             ))
         })?;
 
-        let evidence = DuplicityEvidence {
+        let evidence = self.record_duplicity(DuplicityEvidence {
             prefix: prefix.clone(),
             sn,
             first_seen_said: existing_said.to_string(),
             duplicitous_said: said,
             first_seen_event,
             duplicitous_event: serder.raw().to_vec(),
-        };
-
-        Ok(JudgeResult::DuplicityDetected(
-            self.record_duplicity(evidence)?,
-        ))
+            retired_keys,
+        })?;
+        Ok(if retired_keys {
+            JudgeResult::RetiredKeyFork(evidence)
+        } else {
+            JudgeResult::DuplicityDetected(evidence)
+        })
     }
 
-    /// Record duplicity evidence and flag the prefix, in memory and in the
-    /// store.
+    /// The key state of `prefix` after the event at `sn`, which is before
+    /// its last establishment event: from the key states earlier
+    /// establishment events closed, rebuilt from the stored KEL once per
+    /// last establishment event and kept.
+    fn key_state_at(&mut self, prefix: &str, sn: u64) -> Result<Kever, KeriError> {
+        let last_est = self
+            .kevers
+            .get(prefix)
+            .map(|k| k.state().said.clone())
+            .ok_or_else(|| KeriError::NotFound(format!("no KEL for prefix {prefix}")))?;
+        if self
+            .periods
+            .get(prefix)
+            .is_none_or(|(est, _)| *est != last_est)
+        {
+            let periods = direct::establishment_periods(prefix, self.store.as_ref())?;
+            self.periods
+                .insert(prefix.to_string(), (last_est.clone(), periods));
+        }
+        let (_, periods) = &self.periods[prefix];
+        // Periods are in order and each ends where the next begins: the first
+        // that reaches `sn` holds it.
+        let at = periods.partition_point(|p| p.sn() < sn);
+        let period = periods
+            .get(at)
+            .ok_or_else(|| KeriError::NotFound(format!("no key state of {prefix} at sn {sn}")))?;
+        Ok(period.at(sn)?)
+    }
+
+    /// Record duplicity evidence and, unless it is of a fork by retired keys,
+    /// flag the prefix, in memory and in the store.
     ///
     /// The prefix is flagged in memory first, so a failed store write still
     /// leaves this Judge refusing it. Evidence is only recorded if both the
-    /// per-prefix and global caps have not been reached; the prefix is always
-    /// flagged.
+    /// per-prefix and global caps have not been reached; a prefix with
+    /// evidence by its current keys is always flagged.
     fn record_duplicity(
         &mut self,
         evidence: DuplicityEvidence,
     ) -> Result<DuplicityEvidence, KeriError> {
-        self.duplicitous.insert(evidence.prefix.clone());
+        if !evidence.retired_keys {
+            self.duplicitous.insert(evidence.prefix.clone());
+        }
 
         let prefix_count = self
             .del
             .iter()
-            .filter(|e| e.prefix == evidence.prefix)
+            .filter(|e| e.prefix == evidence.prefix && e.retired_keys == evidence.retired_keys)
             .count();
         let known = self.del.iter().any(|e| {
             e.prefix == evidence.prefix
@@ -338,8 +424,12 @@ impl Judge {
         let keep = !known && self.del.len() < MAX_DEL_TOTAL && prefix_count < MAX_DEL_PER_PREFIX;
 
         let record = keep.then(|| DuplicityRecord::from(&evidence));
-        self.store
-            .put_duplicity(&evidence.prefix, record.as_ref())?;
+        // Without a record the store call only flags the prefix, which
+        // evidence by retired keys must not do.
+        if record.is_some() || !evidence.retired_keys {
+            self.store
+                .put_duplicity(&evidence.prefix, record.as_ref())?;
+        }
         if keep {
             self.del.push(evidence.clone());
         }
@@ -694,9 +784,11 @@ mod tests {
 
     /// Regression (KERI-B006): a fork signed by a key a later rotation
     /// retired was checked against the current key state, failed, and went
-    /// unrecorded.
+    /// unrecorded. It is recorded, but whoever holds a retired key cannot
+    /// brand the identifier duplicitous: it stays trusted, keeps accepting
+    /// its controller's events, and stays so across a restart.
     #[test]
-    fn test_judge_flags_a_fork_by_a_retired_key() {
+    fn test_judge_records_a_fork_by_a_retired_key_without_flagging() {
         let (mut hab1, icp_msg, hab1_store) = make_hab("hab1", [0xDE; 16]);
         let (mut hab2, _, hab2_store) = make_hab("hab2", [0xDE; 16]);
         let ixn_a = hab1
@@ -719,15 +811,158 @@ mod tests {
             )
             .unwrap();
 
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut judge = Judge::new(Box::new(LmdbStore::open(dir.path()).unwrap())).unwrap();
+            judge.process(&icp_msg).unwrap();
+            judge.process(&ixn_a).unwrap();
+            judge.process(&rot).unwrap();
+            match judge.process(&ixn_b).unwrap() {
+                JudgeResult::RetiredKeyFork(ev) => {
+                    assert_eq!(ev.sn, 1);
+                    assert!(ev.retired_keys);
+                }
+                other => panic!("expected RetiredKeyFork, got {other:?}"),
+            }
+            assert_eq!(judge.verdict(hab1.prefix()), Verdict::Trusted);
+            assert_eq!(judge.evidence_for(hab1.prefix()).len(), 1);
+            let next = hab1
+                .interact(
+                    &[affinidi_keri_core::sad!({"d": "EAnchorC_document_hash_CCCCCCCCCCCCC"})],
+                    hab1_store.as_ref(),
+                )
+                .unwrap();
+            assert!(matches!(
+                judge.process(&next).unwrap(),
+                JudgeResult::Accepted(_)
+            ));
+        }
+        let mut judge = Judge::new(Box::new(LmdbStore::open(dir.path()).unwrap())).unwrap();
+        assert!(!judge.is_duplicitous(hab1.prefix()));
+        assert_eq!(judge.evidence_for(hab1.prefix()).len(), 1);
+        let next = hab1
+            .interact(
+                &[affinidi_keri_core::sad!({"d": "EAnchorD_document_hash_DDDDDDDDDDDDD"})],
+                hab1_store.as_ref(),
+            )
+            .unwrap();
+        assert!(matches!(
+            judge.process(&next).unwrap(),
+            JudgeResult::Accepted(_)
+        ));
+        assert_eq!(judge.verdict(hab1.prefix()), Verdict::Trusted);
+    }
+
+    /// Genuine duplicity after a rotation: two different events at one
+    /// sequence number, both signed by the current keys, flag the prefix.
+    #[test]
+    fn test_judge_flags_a_fork_by_current_keys_after_a_rotation() {
+        let (mut hab1, icp_msg, hab1_store) = make_hab("hab1", [0xDE; 16]);
+        let (mut hab2, _, hab2_store) = make_hab("hab2", [0xDE; 16]);
+        let rotation = crate::config::RotationConfig::default();
+        let rot1 = hab1.rotate(&rotation, hab1_store.as_ref()).unwrap();
+        let rot2 = hab2.rotate(&rotation, hab2_store.as_ref()).unwrap();
+        assert_eq!(rot1, rot2, "the same salt makes the same rotation");
+        let ixn_a = hab1
+            .interact(
+                &[affinidi_keri_core::sad!({"d": "EAnchorA_document_hash_AAAAAAAAAAAAA"})],
+                hab1_store.as_ref(),
+            )
+            .unwrap();
+        let ixn_b = hab2
+            .interact(
+                &[affinidi_keri_core::sad!({"d": "EAnchorB_document_hash_BBBBBBBBBBBBB"})],
+                hab2_store.as_ref(),
+            )
+            .unwrap();
+
         let mut judge = Judge::new(temp_store()).unwrap();
         judge.process(&icp_msg).unwrap();
+        judge.process(&rot1).unwrap();
         judge.process(&ixn_a).unwrap();
-        judge.process(&rot).unwrap();
         match judge.process(&ixn_b).unwrap() {
-            JudgeResult::DuplicityDetected(ev) => assert_eq!(ev.sn, 1),
+            JudgeResult::DuplicityDetected(ev) => {
+                assert_eq!(ev.sn, 2);
+                assert!(!ev.retired_keys);
+            }
             other => panic!("expected DuplicityDetected, got {other:?}"),
         }
         assert_eq!(judge.verdict(hab1.prefix()), Verdict::Duplicitous);
+        // The current key state verified it: nothing was replayed.
+        assert!(judge.periods.is_empty());
+    }
+
+    /// Regression (keri-rs #39): each conflicting event replayed the whole
+    /// KEL to verify it. A forged one in the current establishment period is
+    /// refused against the current key state; one before it, against key
+    /// states rebuilt once per establishment event and then reused.
+    #[test]
+    fn test_judge_verifies_forged_forks_without_replaying_per_request() {
+        let (mut hab, icp_msg, hab_store) = make_hab("hab", [0x5A; 16]);
+        let mut judge = Judge::new(temp_store()).unwrap();
+        judge.process(&icp_msg).unwrap();
+        let mut events = Vec::new();
+        for i in 0..20 {
+            let ixn = hab
+                .interact(
+                    &[affinidi_keri_core::sad!({"d": format!("E{i:_<43}")})],
+                    hab_store.as_ref(),
+                )
+                .unwrap();
+            judge.process(&ixn).unwrap();
+            events.push(ixn);
+        }
+        let rot = hab
+            .rotate(
+                &crate::config::RotationConfig::default(),
+                hab_store.as_ref(),
+            )
+            .unwrap();
+        judge.process(&rot).unwrap();
+        let ixn = hab
+            .interact(
+                &[affinidi_keri_core::sad!({"d": "EAfter_document_hash________________"})],
+                hab_store.as_ref(),
+            )
+            .unwrap();
+        judge.process(&ixn).unwrap();
+
+        // A conflicting body with no signatures, at `sn`.
+        let forged = |sn: u64| {
+            let mut sad = affinidi_keri_core::serder::Serder::from_raw(&events[0])
+                .unwrap()
+                .sad()
+                .clone();
+            sad.insert("v", "KERI10JSON000000_");
+            sad.insert("s", format!("{sn:x}"));
+            sad.insert("a", affinidi_keri_core::sad::SadValue::Array(vec![]));
+            // Size the version string, then compute the SAID over it.
+            let json = affinidi_keri_core::version::SerializationKind::Json;
+            affinidi_keri_core::said::compute_said(&mut sad, "d", "E", json).unwrap();
+            let mut sad = affinidi_keri_core::serder::Serder::new(json, sad)
+                .unwrap()
+                .take_sad();
+            affinidi_keri_core::said::compute_said(&mut sad, "d", "E", json).unwrap();
+            affinidi_keri_core::serder::Serder::new(json, sad)
+                .unwrap()
+                .raw()
+                .to_vec()
+        };
+
+        // In the current period (after the rotation at sn 21).
+        assert!(judge.process(&forged(22)).is_err());
+        assert!(judge.periods.is_empty(), "replayed for the current period");
+
+        // Before the rotation: built once, then reused.
+        assert!(judge.process(&forged(5)).is_err());
+        let built = judge.periods[hab.prefix()].1.as_ptr();
+        assert_eq!(judge.periods[hab.prefix()].1.len(), 1);
+        for sn in [1, 7, 20] {
+            assert!(judge.process(&forged(sn)).is_err());
+        }
+        assert_eq!(judge.periods[hab.prefix()].1.as_ptr(), built, "rebuilt");
+        assert!(!judge.is_duplicitous(hab.prefix()));
+        assert!(judge.del().is_empty());
     }
 
     /// A conflicting event that does not verify against the key state at its
@@ -796,10 +1031,16 @@ mod tests {
         ));
         assert_eq!(judge.verdict(&kel.prefix), Verdict::Trusted);
 
-        // A fork at sn 1 signed by R0, which the recovery retired.
+        // A fork at sn 1 signed by R0, which the recovery retired: recorded,
+        // but the recovered identifier is not branded duplicitous.
         match judge.process(&kel.ixn1_fork.composed).unwrap() {
-            JudgeResult::DuplicityDetected(ev) => assert_eq!(ev.sn, 1),
-            other => panic!("expected DuplicityDetected, got {other:?}"),
+            JudgeResult::RetiredKeyFork(ev) => {
+                assert_eq!(ev.sn, 1);
+                assert!(ev.retired_keys);
+            }
+            other => panic!("expected RetiredKeyFork, got {other:?}"),
         }
+        assert_eq!(judge.verdict(&kel.prefix), Verdict::Trusted);
+        assert_eq!(judge.evidence_for(&kel.prefix).len(), 1);
     }
 }

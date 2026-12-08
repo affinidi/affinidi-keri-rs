@@ -522,6 +522,34 @@ impl Kever {
         })
     }
 
+    /// The key state as it stood after the event at `sn`, for `sn` from the
+    /// last establishment event up to the latest event: the keys are the
+    /// current ones, so it is rebuilt without replaying the KEL.
+    ///
+    /// # Errors
+    /// Returns `CoreError::Validation` for an `sn` before the last
+    /// establishment event (a state under keys it retired) or after the
+    /// latest event.
+    pub fn at(&self, sn: u64) -> Result<Kever, CoreError> {
+        if sn > self.state.sn {
+            return Err(CoreError::Validation(format!(
+                "sn {sn} is after the latest event, at sn {}",
+                self.state.sn
+            )));
+        }
+        if sn == self.state.sn {
+            return Ok(self.clone());
+        }
+        // est.sn <= sn < state.sn: the state the next event at sn + 1 would
+        // be verified against, as a superseding rotation is.
+        self.recovery_base(sn + 1).map_err(|_| {
+            CoreError::Validation(format!(
+                "sn {sn} is before the last establishment event, at sn {}",
+                self.est.sn
+            ))
+        })
+    }
+
     /// Verify signatures over a message using the current key set.
     ///
     /// Each signature's index maps to a key in the current key list.

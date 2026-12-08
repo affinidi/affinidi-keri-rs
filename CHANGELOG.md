@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Follow-ups from the SEC-4254 verification (items 6 and 7, and the lower
+keri-rs items).
+
+### Security
+
+- **Every seal shape that anchors a registry event counts for the
+  anti-omission check** (KERI-B001, `affinidi-keri-core`). A 2.x registry
+  event was anchored by any seal whose `d` was its SAID, but only `{s, d}`
+  (in that key order), `{i, s, d}` and digest-only seals were attributed, so
+  a withheld revocation anchored by `{d, s}`, a typed `{t, d}`, or a bare
+  SAID after earlier `{s, d}` seals read as issued. Seal keys are now matched
+  as a set; a seal naming a subject (`i`) is attributed when the subject is a
+  registry or credential of the stream, and anchors a 2.x event only when it
+  is that event's registry; any other seal is attributed from the first KEL
+  event that anchors one of the stream's 2.x registry events.
+- **CESR parsing is linear in the stream** (VLM-4617 / FTL-32282,
+  `affinidi-keri-core`). Each attachment group, and each item of a
+  count-mode group, re-checked the rest of the stream for non-ASCII bytes,
+  so cost grew with the square of the input before any signature check.
+  Attachments are now read from ASCII runs found once per `parse_all`
+  buffer and passed down as `&str`. A non-ASCII body (CBOR, MessagePack,
+  UTF-8 JSON) after a message's attachments no longer fails the stream.
+- **A fork signed only by retired keys no longer brands an identifier
+  duplicitous** (keri-rs #39 / KERI-B006, `affinidi-keri`,
+  `affinidi-keri-db`). The `Judge` records it (new
+  `JudgeResult::RetiredKeyFork`, `DuplicityEvidence::retired_keys`,
+  `DuplicityRecord::retired_keys`) and keeps accepting the identifier's
+  events, including after a recovery rotation. A fork signed by the current
+  keys is still `DuplicityDetected` and flags the prefix. A conflicting
+  event is verified against the current key state when it falls after the
+  last establishment event (new `Kever::at`), and otherwise against key
+  states rebuilt once per establishment event, instead of a full KEL replay
+  per request. Prefixes a 0.9.0 Judge already flagged for a retired-key fork
+  stay flagged.
+- **A store-backed identifier resumes at the head of its log** (KERI-B005,
+  `affinidi-keri`). `Hab` writes its resumable state with every event, not
+  only inception, and `Habery::resume` checks the resumed identifier against
+  the store's re-verified KEL (new `Hab::verify_current`): a rolled-back or
+  stale record is refused rather than signing with retired keys or forking
+  the log. `Hab::resume` alone reads no log and still checks only that the
+  state is well formed.
+
 ## [0.9.0] - 2026-12-06
 
 Security hardening from the SEC-4254 review: the CESR parser, direct mode and

@@ -107,25 +107,21 @@ fn sigs_from_stored(bytes: &[u8]) -> Result<Vec<Siger>, KeriError> {
 /// # Errors
 /// Returns `KeriError` if the stored KEL cannot be read or does not verify.
 pub fn load_kever(prefix: &str, store: &dyn KeriStore) -> Result<Option<Kever>, KeriError> {
-    replay_kel(prefix, store, u64::MAX)
+    replay_kel(prefix, store, |_| {})
 }
 
-/// The key state of `prefix` as it stood after the event at `sn` of the
-/// stored KEL, rebuilt and re-verified as [`load_kever`] does. `None` when
-/// the store holds no KEL for `prefix`; an error if the KEL ends before `sn`.
-pub(crate) fn load_kever_at(
+/// The key states of `prefix` that later establishment events closed, in
+/// order: for each establishment event after inception, the key state just
+/// before it, rebuilt and re-verified as [`load_kever`] does. Each covers,
+/// through [`Kever::at`], the sequence numbers from its own establishment
+/// event up to the event before the next one.
+pub(crate) fn establishment_periods(
     prefix: &str,
     store: &dyn KeriStore,
-    sn: u64,
-) -> Result<Option<Kever>, KeriError> {
-    let kever = replay_kel(prefix, store, sn)?;
-    match &kever {
-        Some(k) if k.sn() != sn => Err(KeriError::NotFound(format!(
-            "the KEL of {prefix} ends at sn {}, before sn {sn}",
-            k.sn()
-        ))),
-        _ => Ok(kever),
-    }
+) -> Result<Vec<Kever>, KeriError> {
+    let mut periods = Vec::new();
+    replay_kel(prefix, store, |before| periods.push(before.clone()))?;
+    Ok(periods)
 }
 
 /// Whether `serder`, the KEL's entry after `tip`, is an interaction event a
@@ -169,14 +165,16 @@ fn is_superseded(
     Ok(true)
 }
 
-/// Replay the stored KEL of `prefix` up to and including `until`.
-fn replay_kel(prefix: &str, store: &dyn KeriStore, until: u64) -> Result<Option<Kever>, KeriError> {
+/// Replay the stored KEL of `prefix`, handing `before_establishment` the key
+/// state just before each establishment event after inception.
+fn replay_kel(
+    prefix: &str,
+    store: &dyn KeriStore,
+    mut before_establishment: impl FnMut(&Kever),
+) -> Result<Option<Kever>, KeriError> {
     let kel = store.get_kel(prefix)?;
     let mut kever: Option<Kever> = None;
     for (expected_sn, (sn, said)) in (0u64..).zip(kel) {
-        if sn > until {
-            break;
-        }
         if sn != expected_sn {
             return Err(KeriError::Core(CoreError::OutOfOrder {
                 expected: expected_sn,
@@ -204,6 +202,9 @@ fn replay_kel(prefix: &str, store: &dyn KeriStore, until: u64) -> Result<Option<
             Some(k) => {
                 if is_superseded(&serder, k, prefix, sn, store)? {
                     break;
+                }
+                if serder.ilk()? != "ixn" {
+                    before_establishment(k);
                 }
                 k.update(&serder, &sigs)?;
             }

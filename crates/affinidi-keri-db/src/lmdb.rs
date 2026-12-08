@@ -419,7 +419,9 @@ impl KeriStore for LmdbStore {
         evidence: Option<&DuplicityRecord>,
     ) -> Result<(), DbError> {
         let mut wtxn = self.env.write_txn()?;
-        self.dups.put(&mut wtxn, prefix, &[])?;
+        if evidence.is_none_or(|r| !r.retired_keys) {
+            self.dups.put(&mut wtxn, prefix, &[])?;
+        }
         if let Some(record) = evidence {
             if record.prefix != prefix {
                 return Err(DbError::Database(
@@ -662,6 +664,13 @@ mod tests {
             duplicitous_said: "Eb".into(),
             first_seen_event: b"a".to_vec(),
             duplicitous_event: b"b".to_vec(),
+            retired_keys: false,
+        };
+        // Evidence of a fork by retired keys is kept, but flags nothing.
+        let retired = DuplicityRecord {
+            prefix: "ERETIRED".into(),
+            retired_keys: true,
+            ..record.clone()
         };
         {
             let store = LmdbStore::open(dir.path()).unwrap();
@@ -670,6 +679,7 @@ mod tests {
             // Idempotent.
             store.put_duplicity("EPRE", Some(&record)).unwrap();
             store.put_duplicity("EOTHER", None).unwrap();
+            store.put_duplicity("ERETIRED", Some(&retired)).unwrap();
             let mut wrong = record.clone();
             wrong.prefix = "EWRONG".into();
             assert!(store.put_duplicity("EPRE", Some(&wrong)).is_err());
@@ -679,7 +689,10 @@ mod tests {
             store.list_duplicitous().unwrap(),
             vec!["EOTHER".to_string(), "EPRE".to_string()]
         );
-        assert_eq!(store.get_duplicity_records(10).unwrap(), vec![record]);
+        assert_eq!(
+            store.get_duplicity_records(10).unwrap(),
+            vec![record, retired]
+        );
         assert!(store.get_duplicity_records(0).unwrap().is_empty());
     }
 
