@@ -27,11 +27,12 @@
 //! anchors must be in the stream.** keripy checks that what is presented is
 //! anchored, not that everything anchored is presented, so a stream that
 //! leaves out a revocation would read as issued. Here a KEL seal that names a
-//! registry event missing from the stream fails the whole read. A seal is
-//! attributed to a registry by its shape: a 2.x transaction event seal
-//! (`{s, d}`), or a 1.x seal (`{i, s, d}`) whose `i` is a registry or a
-//! credential the stream shows. A bare digest seal (`{d}`) names nothing it
-//! can be attributed to, so it is not checked.
+//! registry event missing from the stream fails the whole read. Every seal
+//! shape accepted as an anchor is checked, its keys matched as a set: a seal
+//! naming a subject (`i`) when the subject is a registry or credential the
+//! stream shows; a 2.x transaction event seal (`{s, d}`) always; and a seal
+//! that names nothing (a bare SAID, `{d}`, a typed `{t, d}`) from the first
+//! KEL event that anchors one of the stream's 2.x registry events on.
 
 pub mod write;
 
@@ -535,85 +536,100 @@ fn is_registry_event(msg: &ParsedMessage) -> bool {
         || (is_acdc(msg) && matches!(ilk_of(msg), Some("rip" | "bup" | "upd")))
 }
 
-/// The digest a digest-only seal names: a bare SAID string, or an object
-/// with `d` alone (keripy's `sealDigests`).
-fn digest_only_seal(seal: &SadValue) -> Option<&str> {
+/// The digest a seal names, in every shape a 2.x registry event may be
+/// anchored by: a bare SAID (keripy's `sealDigests`), or an object's `d`
+/// whatever its other keys (`{d}`, `{s, d}`, a typed `{t, d}`, ...).
+fn seal_digest(seal: &SadValue) -> Option<&str> {
     match seal {
         SadValue::String(s) => Some(s),
-        SadValue::Object(obj) if obj.len() == 1 => obj.get("d").and_then(|v| v.as_str()),
+        SadValue::Object(obj) => obj.get("d").and_then(|v| v.as_str()),
         _ => None,
     }
+}
+
+/// Whether `seal` anchors 2.x registry event `said` of `registry`: it
+/// names `said` as its digest, and if it names a subject (`i`), that subject
+/// is the registry. A seal naming another subject anchors that subject's
+/// event (a delegate's, a 1.x registry's), not this registry's.
+fn anchors_v2(seal: &SadValue, registry: &str, said: &str) -> bool {
+    seal_digest(seal) == Some(said) && seal.get("i").is_none_or(|i| i.as_str() == Some(registry))
+}
+
+/// Whether `seal` is a 2.x transaction event seal `{s, d}`, its keys in
+/// either order.
+fn is_source_seal(seal: &SadValue) -> bool {
+    seal.as_object()
+        .is_some_and(|o| o.len() == 2 && o.contains_key("s") && o.contains_key("d"))
 }
 
 /// Every registry event the issuer's KEL anchors (as far as the read sees)
 /// must be in the stream.
 ///
-/// A seal that says what it anchors (`{s, d}`, or `{i, s, d}` naming a
-/// registry or credential the stream shows) is checked directly. A
-/// digest-only seal (bare SAID or `{d}`) does not say what it anchors, so it
-/// is attributed by the issuer's own practice: once the issuer has anchored a
-/// registry event of this stream digest-only, every later digest-only seal it
-/// makes may be a registry event too, and one whose event is not in the
-/// stream fails the read rather than letting a withheld update (say, a
-/// revocation) go unseen.
+/// Every seal the anchoring rules accept for a registry event is checked,
+/// whatever its shape or key order, so that a holder cannot withhold an
+/// update (say, a revocation) the issuer anchored in a shape the check
+/// would not attribute:
+///
+/// - A seal naming a subject (`i`) is attributable when the subject is a
+///   registry or credential the stream shows. Any other subject is someone
+///   else's event, which [`anchors_v2`] and `anchored_v1` do not accept for
+///   this stream either.
+/// - A `{s, d}` seal is a transaction event seal: always attributable.
+/// - Any other seal (a bare SAID, `{d}`, a typed `{t, d}`, ...) does not
+///   say what it anchors. From the first KEL event that anchors one of the
+///   stream's 2.x registry events, in any shape, every such seal may be a
+///   registry event, and one whose digest is not in the stream fails the
+///   read. Seals before that point predate the registry and are left alone.
 fn check_anchored_events_present(
     stream: &[ParsedMessage],
     log: &IssuerLog,
 ) -> Result<(), RegistryError> {
     let present = |d: &str| stream.iter().any(|m| said_of(m) == Some(d));
-    // 1.x registries and credentials the stream shows: a seal naming one of
-    // them as `i` anchors one of its registry events.
-    let v1_subjects: Vec<&str> = stream
+    // Registries and credentials the stream shows: a seal naming one of
+    // them as `i` anchors one of its registry events. (A 2.x `rip`'s own `i`
+    // is the issuer, not a registry.)
+    let subjects: Vec<&str> = stream
         .iter()
         .filter(|m| is_keri(m) && matches!(ilk_of(m), Some("vcp" | "iss" | "bis")))
         .flat_map(|m| {
             let sad = m.serder.sad();
             [said_of(m), sad.get("i").and_then(|v| v.as_str())]
         })
+        .chain(
+            stream
+                .iter()
+                .filter(|m| is_acdc(m) && ilk_of(m) == Some("rip"))
+                .map(said_of),
+        )
         .flatten()
         .collect();
-    let registry_saids: Vec<&str> = stream
+    let v2_saids: Vec<&str> = stream
         .iter()
-        .filter(|m| is_registry_event(m))
+        .filter(|m| is_acdc(m) && is_registry_event(m))
         .filter_map(said_of)
         .collect();
-    // The first KEL event that anchors one of the stream's registry events
-    // by digest alone: from there on, digest-only seals are attributable.
-    let digest_only_from = log
+    // The first KEL event that anchors one of the stream's 2.x registry
+    // events, in any shape: from there on, seals that do not say what they
+    // anchor are attributable.
+    let unnamed_from = log
         .visible()
         .find(|e| {
             e.seals
                 .iter()
-                .filter_map(digest_only_seal)
-                .any(|d| registry_saids.contains(&d))
+                .filter_map(seal_digest)
+                .any(|d| v2_saids.contains(&d))
         })
         .map(|e| e.sn);
 
     for event in log.visible() {
         for seal in &event.seals {
-            if let Some(d) = digest_only_seal(seal) {
-                if digest_only_from.is_some_and(|from| event.sn >= from) && !present(d) {
-                    return Err(RegistryError::MissingAnchoredEvent {
-                        digest: d.to_string(),
-                        sn: event.sn,
-                    });
-                }
-                continue;
-            }
-            let Some(obj) = seal.as_object() else {
+            let Some(d) = seal_digest(seal) else {
                 continue;
             };
-            let Some(d) = obj.get("d").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-            let attributable = match keys.as_slice() {
-                ["s", "d"] => true, // a 2.x transaction event seal
-                ["i", "s", "d"] => obj
-                    .get("i")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|i| v1_subjects.contains(&i)),
-                _ => false,
+            let attributable = match seal.get("i") {
+                Some(i) => i.as_str().is_some_and(|i| subjects.contains(&i)),
+                None if is_source_seal(seal) => true,
+                None => unnamed_from.is_some_and(|from| event.sn >= from),
             };
             if attributable && !present(d) {
                 return Err(RegistryError::MissingAnchoredEvent {
@@ -881,7 +897,7 @@ mod v2 {
                 reason: "its inception is not at n 0".into(),
             });
         }
-        match anchored_v2(log, registry) {
+        match anchored_v2(log, registry, registry) {
             Anchoring::Within(_) => {}
             Anchoring::Later => return Ok(Ok(None)),
             Anchoring::Absent => {
@@ -975,7 +991,7 @@ mod v2 {
         if rsad.get("n").and_then(|v| v.as_str()) != Some("0") {
             return Err(broken("its inception is not at n 0".into()));
         }
-        match anchored_v2(log, registry) {
+        match anchored_v2(log, registry, registry) {
             Anchoring::Within(_) => {}
             Anchoring::Later => {
                 return Err(broken("it is not incepted yet, as of the limit".into()));
@@ -1009,12 +1025,11 @@ mod v2 {
     }
 
     /// A 2.x registry event is anchored by any seal carrying its SAID as `d`,
-    /// or by its SAID alone (keripy `sealDigests`).
-    fn anchored_v2(log: &IssuerLog, said: &str) -> Anchoring {
-        log.anchoring(|seal| match seal {
-            SadValue::String(s) => s == said,
-            other => other.get("d").and_then(|v| v.as_str()) == Some(said),
-        })
+    /// or by its SAID alone (keripy `sealDigests`), unless the seal names a
+    /// subject other than the registry. Every seal this accepts is one
+    /// `check_anchored_events_present` attributes.
+    fn anchored_v2(log: &IssuerLog, registry: &str, said: &str) -> Anchoring {
+        log.anchoring(|seal| anchors_v2(seal, registry, said))
     }
 
     /// The registry's updates the read may see, in order, each with its
@@ -1048,7 +1063,7 @@ mod v2 {
                     "update {said} is at n 0, which is the inception's"
                 )));
             }
-            match anchored_v2(log, &said) {
+            match anchored_v2(log, registry, &said) {
                 Anchoring::Within(a) => visible.push((n, m, a)),
                 Anchoring::Later => {}
                 Anchoring::Absent => return Err(RegistryError::UnanchoredEvent { said }),
@@ -1267,5 +1282,182 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    /// Which of the log's seals a test reshapes.
+    #[derive(Clone, Copy)]
+    enum Pick {
+        /// Every seal.
+        Every,
+        /// The revoking update's seal alone: the latest KEL event's. The
+        /// earlier ones keep keripy's `{s, d}`.
+        Revoking,
+    }
+
+    /// A keripy fixture's stream and issuer log, with each `{s, d}` seal the
+    /// log holds that `pick` picks replaced by `reshape(s, d)`.
+    fn reshaped(name: &str, pick: Pick, reshape: Reshape) -> (Vec<ParsedMessage>, IssuerLog) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(FIXTURES)
+            .join(format!("{name}.cesr"));
+        let stream = parser::parse_all(&std::fs::read(path).unwrap()).unwrap();
+        let mut log = IssuerLog::replay(&stream, ISSUER).unwrap();
+        let last = log.events.len() - 1;
+        for (at, event) in log.events.iter_mut().enumerate() {
+            if matches!(pick, Pick::Revoking) && at != last {
+                continue;
+            }
+            for seal in &mut event.seals {
+                let s = seal.get("s").and_then(|v| v.as_str()).map(str::to_string);
+                let d = seal.get("d").and_then(|v| v.as_str()).map(str::to_string);
+                if let (Some(s), Some(d)) = (s, d) {
+                    *seal = reshape(&s, &d);
+                }
+            }
+        }
+        (stream, log)
+    }
+
+    fn object(pairs: &[(&str, &str)]) -> SadValue {
+        let mut obj = SadValue::object();
+        for (k, v) in pairs {
+            obj.insert(*k, SadValue::String((*v).to_string()));
+        }
+        obj
+    }
+
+    /// The registry the fixtures' credential is in.
+    fn registry_of(stream: &[ParsedMessage]) -> String {
+        stream
+            .iter()
+            .find(|m| is_acdc(m) && ilk_of(m) == Some("rip"))
+            .and_then(said_of)
+            .unwrap()
+            .to_string()
+    }
+
+    fn d_then_s(s: &str, d: &str) -> SadValue {
+        object(&[("d", d), ("s", s)])
+    }
+
+    fn typed(_: &str, d: &str) -> SadValue {
+        object(&[("t", "X"), ("d", d)])
+    }
+
+    fn bare_seal(_: &str, d: &str) -> SadValue {
+        bare(d)
+    }
+
+    /// Each shape `anchored_v2` accepts, and which seals of the log get it.
+    /// The bare SAID goes on the revoking update alone: the earlier events
+    /// keep keripy's full `{s, d}` seals.
+    /// Builds a seal from its `s` and `d`.
+    type Reshape = fn(&str, &str) -> SadValue;
+
+    const SHAPES: [(&str, Pick, Reshape); 3] = [
+        ("{d, s}", Pick::Every, d_then_s),
+        ("typed {t, d}", Pick::Every, typed),
+        ("bare SAID after full seals", Pick::Revoking, bare_seal),
+    ];
+
+    /// Control: each shape reads the full stream as revoked.
+    #[test]
+    fn every_accepted_seal_shape_reads_the_full_stream() {
+        for (shape, select, reshape) in SHAPES {
+            let (stream, log) = reshaped("v2-revoked", select, reshape);
+            assert_eq!(status(&stream, &log).unwrap(), Status::Revoked, "{shape}");
+        }
+    }
+
+    /// Regression (KERI-B001): with the revoking update withheld and anchored
+    /// by `{d, s}`, a typed `{t, d}`, or a bare SAID after full seals, the
+    /// stream read as issued.
+    #[test]
+    fn a_withheld_revocation_fails_the_read_in_every_seal_shape() {
+        for (shape, select, reshape) in SHAPES {
+            let (stream, log) = reshaped("v2-revocation-withheld", select, reshape);
+            let result = status(&stream, &log);
+            assert!(
+                matches!(result, Err(RegistryError::MissingAnchoredEvent { .. })),
+                "{shape}: {result:?}"
+            );
+        }
+    }
+
+    /// A seal naming the registry as its subject, keys in any order: it
+    /// anchors, and a withheld one fails the read.
+    #[test]
+    fn a_seal_naming_the_registry_is_attributed_in_any_key_order() {
+        fn named(stream: &[ParsedMessage], s: &str, d: &str) -> SadValue {
+            object(&[("d", d), ("i", &registry_of(stream)), ("s", s)])
+        }
+        for (name, want) in [("v2-revoked", true), ("v2-revocation-withheld", false)] {
+            let (stream, mut log) =
+                reshaped(name, Pick::Every, |s, d| object(&[("s", s), ("d", d)]));
+            for event in &mut log.events {
+                for seal in &mut event.seals {
+                    let s = seal["s"].as_str().unwrap().to_string();
+                    let d = seal["d"].as_str().unwrap().to_string();
+                    *seal = named(&stream, &s, &d);
+                }
+            }
+            let result = status(&stream, &log);
+            if want {
+                assert_eq!(result.unwrap(), Status::Revoked);
+            } else {
+                assert!(
+                    matches!(result, Err(RegistryError::MissingAnchoredEvent { .. })),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    /// Control: a seal naming another subject (a delegate's event, say),
+    /// made after the registry, is not taken for a registry event, and it
+    /// does not anchor one either.
+    #[test]
+    fn a_seal_naming_another_subject_is_someone_elses() {
+        let foreign = "EForeignSubject_____________________________";
+        let (stream, mut log) = reshaped("v2-revoked", Pick::Every, |s, d| {
+            object(&[("s", s), ("d", d)])
+        });
+        let last = log.events.len() - 1;
+        log.events[last].seals.push(object(&[
+            ("i", foreign),
+            ("s", "0"),
+            ("d", "EDelegateInception__________________________"),
+        ]));
+        assert_eq!(status(&stream, &log).unwrap(), Status::Revoked);
+
+        // The revoking update anchored only under another subject is not
+        // anchored at all.
+        let (stream, log) = reshaped("v2-revoked", Pick::Revoking, |s, d| {
+            object(&[
+                ("i", "EForeignSubject_____________________________"),
+                ("s", s),
+                ("d", d),
+            ])
+        });
+        assert!(
+            matches!(
+                designations(&stream, &log, SCHEMA),
+                Err(RegistryError::UnanchoredEvent { .. })
+            ),
+            "a foreign-subject seal anchored the update"
+        );
+    }
+
+    /// Control: after the registry, an unnamed digest the stream does carry
+    /// (any KEL or registry message) is fine.
+    #[test]
+    fn an_unnamed_seal_of_a_carried_message_is_fine() {
+        let (stream, mut log) = reshaped("v2-revoked", Pick::Every, |s, d| {
+            object(&[("s", s), ("d", d)])
+        });
+        let carried = said_of(&stream[0]).unwrap().to_string();
+        let last = log.events.len() - 1;
+        log.events[last].seals.push(bare(&carried));
+        assert_eq!(status(&stream, &log).unwrap(), Status::Revoked);
     }
 }
