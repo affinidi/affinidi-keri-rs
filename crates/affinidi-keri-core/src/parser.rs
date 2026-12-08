@@ -149,13 +149,60 @@ impl ParsedMessage {
 /// Returns `CoreError::ParseError` if the stream cannot be parsed.
 pub fn parse_next(stream: &[u8]) -> Result<(ParsedMessage, usize), CoreError> {
     let mut genus = CounterTable::V1;
-    parse_next_inner(stream, &mut genus)
+    parse_next_inner(stream, 0, &mut genus, &mut Text::new(stream))
 }
 
-fn parse_next_inner(
-    stream: &[u8],
+/// The CESR text of a buffer: from any position, the run of ASCII bytes
+/// there, as `&str`.
+///
+/// Attachments are CESR text (Base64, so ASCII); message bodies need not be
+/// (CBOR, MessagePack, UTF-8 JSON). Each run is found and checked once, then
+/// sliced for every message and group in it, so reading a stream costs time
+/// linear in its length: checking the rest of the stream per group or per
+/// item made it quadratic, before any signature was checked.
+struct Text<'a> {
+    buf: &'a [u8],
+    /// Where `run` starts in `buf`.
+    from: usize,
+    /// ASCII from `from` up to the next non-ASCII byte or the end.
+    run: &'a str,
+}
+
+impl<'a> Text<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self {
+            buf,
+            from: 0,
+            run: "",
+        }
+    }
+
+    /// The text of the buffer from `at` up to its next non-ASCII byte.
+    fn at(&mut self, at: usize) -> &'a str {
+        let at = at.min(self.buf.len());
+        if at < self.from || at > self.from + self.run.len() {
+            let tail = &self.buf[at..];
+            let len = tail
+                .iter()
+                .position(|b| !b.is_ascii())
+                .unwrap_or(tail.len());
+            self.from = at;
+            // ASCII is UTF-8, so this cannot fail.
+            self.run = std::str::from_utf8(&tail[..len]).unwrap_or_default();
+        }
+        &self.run[at - self.from..]
+    }
+}
+
+/// Parse the message at `start` of `buf`, reading its attachments from
+/// `text`, which is over `buf`.
+fn parse_next_inner<'a>(
+    buf: &'a [u8],
+    start: usize,
     genus: &mut CounterTable,
+    text: &mut Text<'a>,
 ) -> Result<(ParsedMessage, usize), CoreError> {
+    let stream = &buf[start..];
     let mut offset = 0;
     // Genus-version counters before the message switch the stream's genus.
     while stream[offset..].starts_with(b"-_") {
@@ -177,7 +224,7 @@ fn parse_next_inner(
     // A message body is a JSON, CBOR or MessagePack map, or (in a 2.x
     // stream) a CESR-native group.
     if first == b'{' || is_cbor_start(first) || is_msgpack_start(first) {
-        let (msg, consumed) = parse_next_sad(rest, *genus)?;
+        let (msg, consumed) = parse_next_sad(rest, *genus, |at| text.at(start + offset + at))?;
         Ok((msg, offset + consumed))
     } else if first == b'-' {
         let counter = read_counter(rest)?;
@@ -185,7 +232,7 @@ fn parse_next_inner(
         if *genus == CounterTable::V2 && matches!(base, "F" | "G") {
             // keripy CounterCodex_2_0: FixBodyGroup, MapBodyGroup. A native
             // CESR body (P8).
-            let (msg, consumed) = parse_next_sad(rest, *genus)?;
+            let (msg, consumed) = parse_next_sad(rest, *genus, |at| text.at(start + offset + at))?;
             return Ok((msg, offset + consumed));
         }
         Err(match (*genus, base) {
@@ -219,6 +266,7 @@ pub fn parse_all(stream: &[u8]) -> Result<Vec<ParsedMessage>, CoreError> {
     let mut messages = Vec::new();
     let mut offset = 0;
     let mut genus = CounterTable::V1;
+    let mut text = Text::new(stream);
 
     while offset < stream.len() {
         // Skip any whitespace between messages
@@ -236,7 +284,7 @@ pub fn parse_all(stream: &[u8]) -> Result<Vec<ParsedMessage>, CoreError> {
             }
         }
 
-        let (msg, consumed) = parse_next_inner(&stream[offset..], &mut genus)?;
+        let (msg, consumed) = parse_next_inner(stream, offset, &mut genus, &mut text)?;
         if consumed == 0 {
             return Err(CoreError::ParseError(
                 "parse_next consumed zero bytes".into(),
@@ -250,8 +298,13 @@ pub fn parse_all(stream: &[u8]) -> Result<Vec<ParsedMessage>, CoreError> {
 }
 
 /// Parse a message body (JSON, CBOR, MessagePack or native CESR) followed by
-/// CESR attachments, read in the stream's genus.
-fn parse_next_sad(stream: &[u8], genus: CounterTable) -> Result<(ParsedMessage, usize), CoreError> {
+/// CESR attachments, read in the stream's genus. `text_at(n)` is the CESR
+/// text of `stream` from byte `n`.
+fn parse_next_sad<'a>(
+    stream: &[u8],
+    genus: CounterTable,
+    text_at: impl FnOnce(usize) -> &'a str,
+) -> Result<(ParsedMessage, usize), CoreError> {
     let serder = Serder::from_raw(stream)?;
     let msg_size = serder.size();
 
@@ -272,8 +325,21 @@ fn parse_next_sad(stream: &[u8], genus: CounterTable) -> Result<(ParsedMessage, 
         )));
     }
 
-    let rest = &stream[msg_size..];
-    let (attachments, att_consumed) = parse_attachments(rest, genus, 0)?;
+    // CESR text is Base64, so all of it is ASCII: the attachments are read
+    // from the run of ASCII after the body, and so no slice can land inside
+    // a multi-byte character. What follows the run is the next message.
+    let text = text_at(msg_size);
+    let (attachments, att_consumed) = parse_attachments(text, genus, 0).map_err(|e| {
+        // A group cut short by a non-ASCII byte: say so.
+        if msg_size + text.len() < stream.len() {
+            CoreError::ParseError(format!(
+                "attachment data contains non-ASCII bytes at offset {}: {e}",
+                msg_size + text.len()
+            ))
+        } else {
+            e
+        }
+    })?;
 
     let total_consumed = msg_size + att_consumed;
     Ok((
@@ -298,24 +364,17 @@ fn parse_next_sad(stream: &[u8], genus: CounterTable) -> Result<(ParsedMessage, 
 ///
 /// Returns the parsed attachments and the number of bytes consumed.
 fn parse_attachments(
-    data: &[u8],
+    text: &str,
     table: CounterTable,
     depth: usize,
 ) -> Result<(Vec<Attachment>, usize), CoreError> {
+    let data = text.as_bytes();
     let mut attachments = Vec::new();
     let mut offset = 0;
 
     // A genus-version counter ends this message's attachments: it opens the
     // next run of the stream.
     while offset < data.len() && data[offset] == b'-' && !data[offset..].starts_with(b"-_") {
-        // CESR text is Base64, so all of it is ASCII. Checked up front so no
-        // later slice can land inside a multi-byte character. A nested span
-        // lies inside a region the outermost level already checked.
-        if depth == 0 && !data[offset..].is_ascii() {
-            return Err(CoreError::ParseError(
-                "attachment data contains non-ASCII bytes".into(),
-            ));
-        }
         // In a 2.x stream a message body group opens the next message: a
         // native CESR body (P8).
         if table == CounterTable::V2
@@ -324,7 +383,7 @@ fn parse_attachments(
         {
             break;
         }
-        let (group, consumed) = parse_group(&data[offset..], table, depth)?;
+        let (group, consumed) = parse_group(&text[offset..], table, depth)?;
         offset += consumed;
         match group {
             Group::One(a) => attachments.push(a),
@@ -344,12 +403,8 @@ enum Group {
 
 /// Parse the counted group at the head of `data`, returning it and the bytes
 /// it occupies.
-fn parse_group(
-    data: &[u8],
-    table: CounterTable,
-    depth: usize,
-) -> Result<(Group, usize), CoreError> {
-    let counter = read_counter(data)?;
+fn parse_group(data: &str, table: CounterTable, depth: usize) -> Result<(Group, usize), CoreError> {
+    let counter = read_counter(data.as_bytes())?;
     let mut offset = counter.size;
     let code = counter.code.clone();
     let count = counter.count;
@@ -437,7 +492,7 @@ fn parse_group(
 }
 
 /// The byte length of `count` quadlets, checked against what is available.
-fn quadlet_span(data: &[u8], count: usize) -> Result<usize, CoreError> {
+fn quadlet_span(data: &str, count: usize) -> Result<usize, CoreError> {
     let span = count
         .checked_mul(4)
         .ok_or_else(|| CoreError::ParseError(format!("quadlet count {count} overflows")))?;
@@ -453,11 +508,11 @@ fn quadlet_span(data: &[u8], count: usize) -> Result<usize, CoreError> {
 /// Read the items of a group with `item`: `count` of them where the table
 /// counts items, or exactly `count` quadlets' worth where it counts quadlets.
 fn take<T>(
-    data: &[u8],
+    data: &str,
     table: CounterTable,
     kind: GroupKind,
     count: usize,
-    item: impl Fn(&[u8]) -> Result<(T, usize), CoreError>,
+    item: impl Fn(&str) -> Result<(T, usize), CoreError>,
 ) -> Result<(Vec<T>, usize), CoreError> {
     let mut items = Vec::new();
     let mut offset = 0;
@@ -504,10 +559,9 @@ fn take<T>(
 /// number, event SAID) triple followed by exactly one nested
 /// controller-indexed-signature group.
 fn parse_trans_idx_sig_group(
-    data: &[u8],
+    text: &str,
     table: CounterTable,
 ) -> Result<(TransIdxSigGroup, usize), CoreError> {
-    let text = ascii(data, "transferable sig group")?;
     let mut offset = 0;
     let (prefix, n) = parse_matter_qb64(&text[offset..], 0, "transferable sig group prefix")?;
     offset += n;
@@ -516,7 +570,7 @@ fn parse_trans_idx_sig_group(
     let (said, n) = parse_matter_qb64(&text[offset..], 0, "transferable sig group said")?;
     offset += n;
 
-    let counter = read_counter(&data[offset..])?;
+    let counter = read_counter(&text.as_bytes()[offset..])?;
     if GroupKind::classify(&counter.code, table) != Some(GroupKind::ControllerIdxSigs) {
         return Err(CoreError::ParseError(format!(
             "transferable sig group has {:?} where indexed signatures were expected",
@@ -525,7 +579,7 @@ fn parse_trans_idx_sig_group(
     }
     offset += counter.size;
     let (sigs, n) = take(
-        &data[offset..],
+        &text[offset..],
         table,
         GroupKind::ControllerIdxSigs,
         counter.count,
@@ -548,23 +602,10 @@ fn parse_trans_idx_sig_group(
     ))
 }
 
-fn ascii<'a>(data: &'a [u8], what: &str) -> Result<&'a str, CoreError> {
-    // CESR is Base64-encoded, so all valid data must be ASCII. Reject
-    // non-ASCII to prevent panics from byte-indexing multi-byte UTF-8.
-    if !data.is_ascii() {
-        return Err(CoreError::ParseError(format!(
-            "{what} data contains non-ASCII bytes"
-        )));
-    }
-    std::str::from_utf8(data)
-        .map_err(|_| CoreError::ParseError(format!("{what} data is not valid UTF-8")))
-}
-
 /// Parse a pair of fixed-size qb64 primitives, as strings: the couple-shaped
 /// groups (first seen replay, seal source) whose members are plain Matter
 /// primitives.
-fn parse_qb64_pair(data: &[u8]) -> Result<((String, String), usize), CoreError> {
-    let text = ascii(data, "couple")?;
+fn parse_qb64_pair(text: &str) -> Result<((String, String), usize), CoreError> {
     let (first, a) = parse_matter_qb64(text, 0, "couple first member")?;
     let (second, b) = parse_matter_qb64(&text[a..], 0, "couple second member")?;
     Ok(((first, second), a + b))
@@ -572,8 +613,7 @@ fn parse_qb64_pair(data: &[u8]) -> Result<((String, String), usize), CoreError> 
 
 /// Parse one blinded state quadruple: BLID, UUID, transaction ACDC SAID and
 /// state, each a fixed-size qb64 primitive.
-fn parse_blinded_state(data: &[u8]) -> Result<(BlindedState, usize), CoreError> {
-    let text = ascii(data, "blinded state")?;
+fn parse_blinded_state(text: &str) -> Result<(BlindedState, usize), CoreError> {
     let (blid, a) = parse_matter_qb64(text, 0, "blinded state BLID")?;
     let (uuid, b) = parse_matter_qb64(&text[a..], 0, "blinded state UUID")?;
     let (acdc, c) = parse_matter_qb64(&text[a + b..], 0, "blinded state ACDC")?;
@@ -589,24 +629,8 @@ fn parse_blinded_state(data: &[u8]) -> Result<(BlindedState, usize), CoreError> 
     ))
 }
 
-/// Parse `count` pairs of fixed-size qb64 primitives (1.x item counts).
-#[cfg(test)]
-fn parse_qb64_pairs(
-    data: &[u8],
-    count: usize,
-) -> Result<(Vec<(String, String)>, usize), CoreError> {
-    take(
-        data,
-        CounterTable::V1,
-        GroupKind::SealSourceCouples,
-        count,
-        parse_qb64_pair,
-    )
-}
-
 /// Parse one indexed signature.
-fn parse_indexed_sig(data: &[u8]) -> Result<(Siger, usize), CoreError> {
-    let text = ascii(data, "indexed sig")?;
+fn parse_indexed_sig(text: &str) -> Result<(Siger, usize), CoreError> {
     let first_char = text
         .chars()
         .next()
@@ -643,21 +667,8 @@ fn parse_indexed_sig(data: &[u8]) -> Result<(Siger, usize), CoreError> {
     Ok((siger, sizage.fs))
 }
 
-/// Parse `count` indexed signatures (1.x item counts).
-#[cfg(test)]
-fn parse_indexed_sigs(data: &[u8], count: usize) -> Result<(Vec<Siger>, usize), CoreError> {
-    take(
-        data,
-        CounterTable::V1,
-        GroupKind::ControllerIdxSigs,
-        count,
-        parse_indexed_sig,
-    )
-}
-
 /// Parse one receipt couple (prefix + non-indexed signature).
-fn parse_receipt_couple(data: &[u8]) -> Result<(ReceiptCouple, usize), CoreError> {
-    let text = ascii(data, "receipt couple")?;
+fn parse_receipt_couple(text: &str) -> Result<(ReceiptCouple, usize), CoreError> {
     let (prefix_qb64, a) = parse_matter_qb64(text, 0, "prefix")?;
     let (sig_qb64, b) = parse_matter_qb64(&text[a..], 0, "signature")?;
     let sig_matter = affinidi_cesr::Matter::from_qb64(&sig_qb64)
@@ -898,6 +909,139 @@ mod tests {
         assert!(result);
     }
 
+    /// A signed JSON `icp` and one controller signature group for it.
+    fn signed_icp() -> (Vec<u8>, String) {
+        let signer = Signer::new("A", [7u8; 32].to_vec()).unwrap();
+        let mut sad = crate::sad!({
+            "v": "KERI10JSON000000_",
+            "t": "icp",
+            "d": "",
+            "i": "",
+            "s": "0",
+            "kt": "1",
+            "k": [signer.verfer().qb64().unwrap()],
+            "nt": "1",
+            "n": ["EDigest"],
+            "bt": "0",
+            "b": [],
+            "c": [],
+            "a": []
+        });
+        said::compute_said(&mut sad, "d", "E", SerializationKind::Json).unwrap();
+        let serder = Serder::new(SerializationKind::Json, sad).unwrap();
+        let sig = signer.sign_indexed(serder.raw(), 0, false).unwrap();
+        let composed = composer::compose_event(&serder, &[sig]).unwrap();
+        let group = String::from_utf8(composed[serder.size()..].to_vec()).unwrap();
+        (serder.raw().to_vec(), group)
+    }
+
+    /// Streams of about `size` bytes shaped for each path that used to
+    /// rescan the rest of the stream: many messages, many groups after one
+    /// body, many empty (four-byte) groups, and many items in count-mode
+    /// groups.
+    fn bulky_streams(size: usize) -> [Vec<u8>; 4] {
+        let (body, group) = signed_icp();
+        let sig = &group[4..];
+
+        let mut messages = Vec::new();
+        while messages.len() < size {
+            messages.extend_from_slice(&body);
+            messages.extend_from_slice(group.as_bytes());
+        }
+
+        let mut groups = body.clone();
+        while groups.len() < size {
+            groups.extend_from_slice(group.as_bytes());
+        }
+
+        let empty = GroupKind::AttachedMaterialQuadlets
+            .counter(CounterTable::V1, 0)
+            .unwrap();
+        let mut empties = body.clone();
+        while empties.len() < size {
+            empties.extend_from_slice(empty.as_bytes());
+        }
+
+        let mut items = body;
+        let per_group = 512;
+        let counter = GroupKind::ControllerIdxSigs
+            .counter(CounterTable::V1, per_group)
+            .unwrap();
+        while items.len() < size {
+            items.extend_from_slice(counter.as_bytes());
+            for _ in 0..per_group {
+                items.extend_from_slice(sig.as_bytes());
+            }
+        }
+        [messages, groups, empties, items]
+    }
+
+    /// The fastest of five timed parses of `stream`, which must succeed.
+    fn parse_time(stream: &[u8]) -> std::time::Duration {
+        (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let parsed = parse_all(stream).unwrap();
+                let took = start.elapsed();
+                assert!(!parsed.is_empty());
+                took
+            })
+            .min()
+            .unwrap()
+    }
+
+    /// Regression (VLM-4617 / FTL-32282): each attachment group, and each
+    /// item of a count-mode group, rechecked the rest of the stream for
+    /// non-ASCII bytes, so parsing cost grew with the square of the stream:
+    /// about 10 s for 1.1 MB in release mode, before any signature check.
+    ///
+    /// Parsing eight times the bytes must cost about eight times as much.
+    /// The bound allows three times that for noise; quadratic cost would be
+    /// sixty-four times.
+    #[test]
+    fn parsing_cost_is_linear_in_the_stream() {
+        const SMALL: usize = 128 * 1024;
+        const LARGE: usize = 8 * SMALL; // 1 MiB
+        for (shape, (small, large)) in ["messages", "groups", "empty groups", "items"]
+            .into_iter()
+            .zip(bulky_streams(SMALL).into_iter().zip(bulky_streams(LARGE)))
+        {
+            let ratio = parse_time(&large).as_secs_f64() / parse_time(&small).as_secs_f64();
+            let bytes = large.len() as f64 / small.len() as f64;
+            assert!(
+                ratio < 3.0 * bytes,
+                "{shape}: {} bytes took {ratio:.1}x as long as {} bytes",
+                large.len(),
+                small.len()
+            );
+        }
+    }
+
+    /// Attachments are ASCII, but what follows them is the next message,
+    /// which need not be: a UTF-8 JSON body after an attached message parses.
+    #[test]
+    fn a_non_ascii_body_after_attachments_parses() {
+        let (body, group) = signed_icp();
+        let mut stream = body;
+        stream.extend_from_slice(group.as_bytes());
+        let mut sad = crate::sad!({
+            "v": "KERI10JSON000000_",
+            "t": "rpy",
+            "d": "",
+            "dt": "2026-12-07T00:00:00.000000+00:00",
+            "r": "/end/role/add",
+            "a": {"name": "caf\u{e9}"}
+        });
+        said::compute_said(&mut sad, "d", "E", SerializationKind::Json).unwrap();
+        let rpy = Serder::new(SerializationKind::Json, sad).unwrap();
+        assert!(!rpy.raw().is_ascii());
+        stream.extend_from_slice(rpy.raw());
+        stream.extend_from_slice(group.as_bytes());
+        let parsed = parse_all(&stream).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].attachments.len(), 1);
+    }
+
     #[test]
     fn test_parse_all_empty() {
         let result = parse_all(&[]);
@@ -1036,23 +1180,5 @@ mod tests {
             err.contains("non-ASCII"),
             "expected non-ASCII error, got: {err}"
         );
-    }
-
-    #[test]
-    fn test_non_ascii_indexed_sigs_returns_error() {
-        // Directly test parse_indexed_sigs with non-ASCII data
-        let data = b"A\xc3\xa9BBBBBBBBBBB";
-        let result = parse_indexed_sigs(data, 1);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("non-ASCII"));
-    }
-
-    #[test]
-    fn test_non_ascii_qb64_pairs_returns_error() {
-        // Directly test parse_qb64_pairs with non-ASCII data
-        let data = b"0\xc3\xa9AAAAAAAAAA";
-        let result = parse_qb64_pairs(data, 1);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("non-ASCII"));
     }
 }
