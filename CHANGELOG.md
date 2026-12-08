@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-08
+
 Follow-ups from the SEC-4254 verification (items 6 and 7, and the lower
 keri-rs items).
 
