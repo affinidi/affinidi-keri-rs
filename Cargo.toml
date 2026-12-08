@@ -26,9 +26,9 @@ publish = true
 # Internal crates. Path + version so `cargo publish` resolves them from the
 # registry while local builds use the workspace copy.
 affinidi-cesr = "0.1.4"
-affinidi-keri-crypto = { version = "0.9.0", path = "crates/affinidi-keri-crypto" }
-affinidi-keri-core = { version = "0.9.0", path = "crates/affinidi-keri-core" }
-affinidi-keri-db = { version = "0.9.0", path = "crates/affinidi-keri-db" }
+affinidi-keri-crypto = { version = "0.10.0", path = "crates/affinidi-keri-crypto" }
+affinidi-keri-core = { version = "0.10.0", path = "crates/affinidi-keri-core" }
+affinidi-keri-db = { version = "0.10.0", path = "crates/affinidi-keri-db" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
