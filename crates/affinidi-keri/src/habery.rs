@@ -49,10 +49,19 @@ impl Habery {
     /// Note that identifiers incepted before this state was persisted in full
     /// cannot be resumed — their stored record lacks the generation indices.
     ///
+    /// The resumed identifier must be at the head of the key event log the
+    /// store holds, re-verified ([`Hab::verify_current`]). A record restored
+    /// from before a later event (a rollback, consistent or not), or one
+    /// written by an earlier release, which updated it only at inception, is
+    /// refused:
+    /// resumed, it would sign with keys a rotation retired, or fork the log
+    /// at an event it already holds.
+    ///
     /// # Errors
-    /// Returns [`KeriError::NotFound`] if the store has no record under `name`,
-    /// or [`KeriError`] if the record is unreadable or the keys cannot be
-    /// derived.
+    /// Returns [`KeriError::NotFound`] if the store has no record under `name`
+    /// or no key event log for it, or [`KeriError`] if the record is
+    /// unreadable, the keys cannot be derived, or the record is not the head
+    /// of the log.
     pub fn resume(&mut self, name: &str, salt: &[u8]) -> Result<&Hab, KeriError> {
         let raw = self
             .store
@@ -66,6 +75,9 @@ impl Habery {
         })?;
 
         let hab = Hab::resume(&state, salt)?;
+        let kever = crate::direct::load_kever(hab.prefix(), self.store.as_ref())?
+            .ok_or_else(|| KeriError::NotFound(format!("no key event log for {name:?}")))?;
+        hab.verify_current(kever.state())?;
         Ok(self.habs.entry(name.to_string()).or_insert(hab))
     }
 

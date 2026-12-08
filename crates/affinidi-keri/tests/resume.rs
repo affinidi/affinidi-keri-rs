@@ -223,3 +223,115 @@ fn resuming_an_unknown_identifier_is_an_error() {
 
     assert!(habery.resume("nobody", SALT).is_err());
 }
+
+/// Regression: a store-backed identifier kept its inception state as its
+/// record, so resuming it after a rotation signed with the retired inception
+/// keys and forked its own log at sn 1. The record now moves with every
+/// event, and a resumed identifier continues from the head of the log.
+#[test]
+fn a_store_backed_identifier_resumes_at_the_head_of_its_log() {
+    use affinidi_keri::habery::Habery;
+    use affinidi_keri_db::lmdb::LmdbStore;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (sn, said) = {
+        let mut habery = Habery::new(Box::new(LmdbStore::open(dir.path()).expect("store")));
+        habery.incept("alice", &config()).expect("incept");
+        habery
+            .rotate("alice", &RotationConfig::default())
+            .expect("rotate");
+        habery.interact("alice", &[]).expect("interact");
+        let hab = habery.get("alice").expect("registered");
+        (hab.sn(), hab.state().last_said)
+    };
+
+    let mut habery = Habery::new(Box::new(LmdbStore::open(dir.path()).expect("store")));
+    let resumed = habery.resume("alice", SALT).expect("resume");
+    assert_eq!(resumed.sn(), sn);
+    assert_eq!(resumed.state().last_said, said);
+    habery
+        .rotate("alice", &RotationConfig::default())
+        .expect("a resumed identifier continues its log");
+}
+
+/// Regression (KERI-B005): a consistent rollback (an earlier record of the
+/// same identifier, restored whole) passed the generation checks and
+/// resumed with keys a rotation had retired. Checked against the log the
+/// store holds, it is refused.
+#[test]
+fn a_rolled_back_record_is_refused() {
+    use affinidi_keri::error::KeriError;
+    use affinidi_keri::habery::Habery;
+    use affinidi_keri_db::KeriStore;
+    use affinidi_keri_db::lmdb::LmdbStore;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut habery = Habery::new(Box::new(LmdbStore::open(dir.path()).expect("store")));
+        habery.incept("alice", &config()).expect("incept");
+        habery
+            .rotate("alice", &RotationConfig::default())
+            .expect("rotate");
+    }
+    let old = LmdbStore::open(dir.path())
+        .expect("store")
+        .get_hab("alice")
+        .expect("read")
+        .expect("record");
+    {
+        let mut habery = Habery::new(Box::new(LmdbStore::open(dir.path()).expect("store")));
+        habery.resume("alice", SALT).expect("resume");
+        habery
+            .rotate("alice", &RotationConfig::default())
+            .expect("rotate");
+    }
+    LmdbStore::open(dir.path())
+        .expect("store")
+        .put_hab("alice", &old)
+        .expect("roll back");
+
+    let mut habery = Habery::new(Box::new(LmdbStore::open(dir.path()).expect("store")));
+    assert!(matches!(
+        habery.resume("alice", SALT),
+        Err(KeriError::Config(_))
+    ));
+}
+
+/// The same check for a caller that keeps the log itself.
+#[test]
+fn a_resumed_identifier_is_checked_against_its_log() {
+    use affinidi_keri_core::kever::Kever;
+    use affinidi_keri_core::parser;
+
+    // The log, as the caller keeps it: inception, rotation, interaction.
+    let (mut hab, icp) = Hab::incept_event("alice", &config()).expect("incept");
+    let state_0 = hab.state();
+    let mut log = icp.composed;
+    log.extend_from_slice(
+        &hab.rotate_event(&RotationConfig::default())
+            .expect("rotate")
+            .composed,
+    );
+    let state_1 = hab.state();
+    log.extend_from_slice(&hab.interact_event(&[]).expect("interact").composed);
+
+    let messages = parser::parse_all(&log).expect("parse");
+    let icp = &messages[0];
+    let verfers = icp.serder.sad()["k"]
+        .as_array()
+        .expect("keys")
+        .iter()
+        .map(|k| affinidi_keri_crypto::Verfer::from_qb64(k.as_str().expect("key")).expect("key"))
+        .collect::<Vec<_>>();
+    let mut kever = Kever::new(&icp.serder, icp.controller_sigs(), &verfers).expect("icp");
+    for m in &messages[1..] {
+        kever.update(&m.serder, m.controller_sigs()).expect("event");
+    }
+
+    let current = Hab::resume(&hab.state(), SALT).expect("resume");
+    current.verify_current(kever.state()).expect("current");
+    for stale in [state_0, state_1] {
+        let resumed = Hab::resume(&stale, SALT).expect("well formed");
+        assert!(resumed.verify_current(kever.state()).is_err(), "{stale:?}");
+    }
+}

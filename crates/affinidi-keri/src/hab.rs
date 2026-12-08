@@ -213,9 +213,15 @@ struct Write<'a> {
     prefix: &'a str,
     sn: u64,
     signatures: &'a [u8],
-    /// The identifier's name and resumable metadata, written with its
-    /// inception.
+    /// The identifier's name and its resumable state ([`HabState`]) as it
+    /// stands after this event, written with every event so the stored
+    /// state is never behind the stored log.
     hab: Option<(&'a str, &'a [u8])>,
+}
+
+/// A [`HabState`] as a store keeps it.
+fn serialize_state(state: &HabState) -> Result<Vec<u8>, KeriError> {
+    serde_json::to_vec(state).map_err(|e| KeriError::Config(e.to_string()))
 }
 
 /// Persists a [`Write`]. Only the store-backed constructors pass one, so a
@@ -562,15 +568,28 @@ impl Hab {
         // authority to rotate.
         let (sig_bytes, composed) = sign_and_compose(&serder, new_signers)?;
 
-        // Store event, KEL, first-seen, signatures in one transaction
+        // Store event, KEL, first-seen, signatures and the state after the
+        // rotation in one transaction
         if let Some(persist) = persist {
+            let after = HabState {
+                signer_gen: self.next_gen,
+                signer_count: self.next_signers.len(),
+                next_gen,
+                next_count: new_next_signers.len(),
+                key_gen: next_gen + 1,
+                last_said: computed_said.clone(),
+                sn: new_sn,
+                backers: new_backers.clone(),
+                ..self.state()
+            };
+            let hab_bytes = serialize_state(&after)?;
             persist(&Write {
                 said: &computed_said,
                 raw: serder.raw(),
                 prefix: &self.prefix,
                 sn: new_sn,
                 signatures: &sig_bytes,
-                hab: None,
+                hab: Some((&self.name, &hab_bytes)),
             })?;
         }
 
@@ -646,6 +665,14 @@ impl Hab {
     /// is a tampered or corrupt state, which would sign with the wrong keys
     /// or rotate back into an earlier, already-exposed generation.
     ///
+    /// That checks the state is well formed, not that it is current: an
+    /// earlier state of the same identifier, restored whole, is well formed
+    /// too, and would sign with keys a rotation since retired. Only the key
+    /// event log can tell, and this reads none. A caller that holds the log
+    /// checks the resumed identifier against it with
+    /// [`verify_current`](Self::verify_current), as
+    /// [`Habery::resume`](crate::habery::Habery::resume) does.
+    ///
     /// # Errors
     /// Returns [`KeriError`] if the generations are inconsistent, or the salt
     /// or the derived keys are unusable.
@@ -700,6 +727,56 @@ impl Hab {
             backers: state.backers.clone(),
             version: state.version,
         })
+    }
+
+    /// Check that this identifier is at the head of its key event log, whose
+    /// verified key state is `key_state`: the same sequence number and latest
+    /// event, the same signing keys, and the same pre-rotation commitment.
+    ///
+    /// A state restored from before a later event (a rollback) fails: its
+    /// keys may be ones a rotation retired, and its next event would fork
+    /// the log.
+    ///
+    /// # Errors
+    /// Returns [`KeriError::Config`] naming the first difference, or
+    /// [`KeriError`] if a key cannot be encoded.
+    pub fn verify_current(
+        &self,
+        key_state: &affinidi_keri_core::key_state::KeyState,
+    ) -> Result<(), KeriError> {
+        let stale = |what: &str| {
+            Err(KeriError::Config(format!(
+                "the state of '{}' is not the head of its key event log ({what}): \
+                 at sn {} with latest event {}, where the log is at sn {} with {}",
+                self.name, self.sn, self.last_said, key_state.sn, key_state.last_event_digest
+            )))
+        };
+        if key_state.prefix != self.prefix {
+            return stale("a different identifier");
+        }
+        if key_state.sn != self.sn || key_state.last_event_digest != self.last_said {
+            return stale("a different latest event");
+        }
+        let keys = self
+            .signers
+            .iter()
+            .map(|s| s.verfer().qb64())
+            .collect::<Result<Vec<_>, _>>()?;
+        if keys != key_state.keys {
+            return stale("different signing keys");
+        }
+        let next = self
+            .next_signers
+            .iter()
+            .map(|s| {
+                let diger = Diger::from_data("E", s.verfer().qb64()?.as_bytes())?;
+                diger.qb64().map_err(KeriError::Crypto)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if next != key_state.next_keys {
+            return stale("a different pre-rotation commitment");
+        }
+        Ok(())
     }
 
     /// Create an interaction event with the given anchors.
@@ -758,15 +835,22 @@ impl Hab {
         // Sign with current signers
         let (sig_bytes, composed) = sign_and_compose(&serder, &self.signers)?;
 
-        // Store event, KEL, first-seen, signatures in one transaction
+        // Store event, KEL, first-seen, signatures and the state after the
+        // event in one transaction
         if let Some(persist) = persist {
+            let after = HabState {
+                last_said: computed_said.clone(),
+                sn: new_sn,
+                ..self.state()
+            };
+            let hab_bytes = serialize_state(&after)?;
             persist(&Write {
                 said: &computed_said,
                 raw: serder.raw(),
                 prefix: &self.prefix,
                 sn: new_sn,
                 signatures: &sig_bytes,
-                hab: None,
+                hab: Some((&self.name, &hab_bytes)),
             })?;
         }
 
