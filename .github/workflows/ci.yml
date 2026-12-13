@@ -129,10 +129,9 @@ jobs:
       # Fails on vulnerabilities; unmaintained/unsound/notice advisories are
       # reported as warnings without failing, as audit-check did.
       #
-      # The ignore list is kept in step with deny.toml's [advisories] ignore
-      # list: chrono "unmaintained", accepted 2026-11-17 (no vulnerability, no
-      # fixed release).
-      - run: cargo audit --ignore RUSTSEC-2026-0543
+      # Any ignore here is kept in step with deny.toml's [advisories] ignore
+      # list (currently empty).
+      - run: cargo audit
 
   deny:
     runs-on: ubuntu-latest

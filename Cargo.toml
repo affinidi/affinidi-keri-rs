@@ -76,8 +76,9 @@ heed = { version = "0.22", default-features = false }
 # Error handling
 thiserror = "2"
 
-# Time
-chrono = { version = "0.4", features = ["serde"] }
+# Time. `affinidi-time` reads the clock on wasm32-unknown-unknown too, where
+# `SystemTime::now()` panics; the public API uses `std::time` types only.
+affinidi-time = "0.1"
 
 # Testing
 hex = "0.4"
