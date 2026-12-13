@@ -123,7 +123,7 @@ jobs:
       - run: cargo generate-lockfile
       # `cargo audit` directly rather than `rustsec/audit-check`, whose latest
       # release (v2.0.0) still targets the deprecated Node.js 20 runtime.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-audit
       # Fails on vulnerabilities; unmaintained/unsound/notice advisories are
