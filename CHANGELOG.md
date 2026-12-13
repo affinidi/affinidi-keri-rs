@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: no `chrono` type in the public API** (`affinidi-keri-core`;
+  chrono is unmaintained, RUSTSEC-2026-0543; affinidi-tdk-rs#1176).
+  `EscrowedEvent::escrowed_at` and `PartiallyWitnessedEntry::escrowed_at` are
+  `std::time::SystemTime` (were `chrono::DateTime<Utc>`), and
+  `Escrow::prune` takes a `std::time::Duration` (was `chrono::Duration`). A
+  `max_age` reaching back before the Unix epoch keeps every entry. Escrow
+  times are in-memory only, so nothing on the wire or on disk changes.
+- The clock is read through `affinidi_time::now()`, which also works on
+  `wasm32-unknown-unknown`. `chrono` is no longer a dependency, and its
+  advisory ignore is gone from `deny.toml` and the CI audit.
+
 ## [0.10.0] - 2026-12-08
 
 Follow-ups from the SEC-4254 verification (items 6 and 7, and the lower

@@ -4,6 +4,7 @@
 //! insufficient signatures) are held in escrow until they can be processed.
 
 use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
 
 use crate::serder::Serder;
 
@@ -19,8 +20,8 @@ pub struct PartiallyWitnessedEntry {
     pub receipts: Vec<(String, Vec<u8>)>,
     /// Required backer threshold.
     pub backer_threshold: usize,
-    /// Timestamp when the event was escrowed.
-    pub escrowed_at: chrono::DateTime<chrono::Utc>,
+    /// When the event was escrowed.
+    pub escrowed_at: SystemTime,
 }
 
 /// An escrowed event waiting to be processed.
@@ -30,8 +31,8 @@ pub struct EscrowedEvent {
     pub serder: Serder,
     /// Collected signature attachments (raw CESR bytes).
     pub signatures: Vec<u8>,
-    /// Timestamp when the event was escrowed.
-    pub escrowed_at: chrono::DateTime<chrono::Utc>,
+    /// When the event was escrowed.
+    pub escrowed_at: SystemTime,
 }
 
 /// Maximum total entries across all escrow categories to prevent resource exhaustion.
@@ -95,7 +96,7 @@ impl Escrow {
         entries.push(EscrowedEvent {
             serder,
             signatures,
-            escrowed_at: chrono::Utc::now(),
+            escrowed_at: affinidi_time::now(),
         });
     }
 
@@ -122,7 +123,7 @@ impl Escrow {
         entries.push(EscrowedEvent {
             serder,
             signatures,
-            escrowed_at: chrono::Utc::now(),
+            escrowed_at: affinidi_time::now(),
         });
     }
 
@@ -150,7 +151,7 @@ impl Escrow {
             signatures,
             receipts: Vec::new(),
             backer_threshold,
-            escrowed_at: chrono::Utc::now(),
+            escrowed_at: affinidi_time::now(),
         };
         self.partially_witnessed.insert(key, entry);
     }
@@ -213,8 +214,12 @@ impl Escrow {
     ///
     /// This prevents the escrow from growing unboundedly when events
     /// never become processable.
-    pub fn prune(&mut self, max_age: chrono::Duration) {
-        let cutoff = chrono::Utc::now() - max_age;
+    ///
+    /// A `max_age` reaching back before the Unix epoch keeps everything.
+    pub fn prune(&mut self, max_age: Duration) {
+        let cutoff = affinidi_time::now()
+            .checked_sub(max_age)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
 
         Self::prune_map(&mut self.out_of_order, cutoff);
         Self::prune_map(&mut self.partially_signed, cutoff);
@@ -223,10 +228,7 @@ impl Escrow {
     }
 
     /// Remove entries older than `cutoff` from a map.
-    fn prune_map(
-        map: &mut HashMap<(String, u64), Vec<EscrowedEvent>>,
-        cutoff: chrono::DateTime<chrono::Utc>,
-    ) {
+    fn prune_map(map: &mut HashMap<(String, u64), Vec<EscrowedEvent>>, cutoff: SystemTime) {
         for events in map.values_mut() {
             events.retain(|e| e.escrowed_at >= cutoff);
         }
@@ -329,7 +331,7 @@ mod tests {
         let old_event = EscrowedEvent {
             serder,
             signatures: vec![],
-            escrowed_at: chrono::Utc::now() - chrono::Duration::hours(2),
+            escrowed_at: affinidi_time::now() - Duration::from_hours(2),
         };
         escrow
             .out_of_order
@@ -339,7 +341,7 @@ mod tests {
         assert_eq!(escrow.out_of_order_count(), 1);
 
         // Prune events older than 1 hour
-        escrow.prune(chrono::Duration::hours(1));
+        escrow.prune(Duration::from_hours(1));
         assert_eq!(escrow.out_of_order_count(), 0);
     }
 
@@ -352,7 +354,7 @@ mod tests {
         assert_eq!(escrow.out_of_order_count(), 1);
 
         // Prune events older than 1 hour - recent event should remain
-        escrow.prune(chrono::Duration::hours(1));
+        escrow.prune(Duration::from_hours(1));
         assert_eq!(escrow.out_of_order_count(), 1);
     }
 
